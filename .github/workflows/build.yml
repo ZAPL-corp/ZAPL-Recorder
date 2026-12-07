@@ -78,7 +78,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: zapl-recorder-windows-x64
-          path: zapl-recorder-windows-x64.zip
+          path: dist/*
           if-no-files-found: error
 
       - name: Publish release
