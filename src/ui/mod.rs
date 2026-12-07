@@ -125,6 +125,15 @@ pub fn toolbar(app: &mut RecorderApp, ui: &mut egui::Ui) {
 
     ui.horizontal(|ui| {
         ui.label(RichText::new("Пресет").small().color(TEXT_WEAK));
+        if ui
+            .button("540p30")
+            .on_hover_text("Для слабого ПК: заметно меньше нагрузка")
+            .clicked()
+        {
+            app.cfg.settings.bitrate_kbps = 2500;
+            app.cfg.settings.fps = 30;
+            app.apply_resolution(960, 540);
+        }
         if ui.button("720p30").clicked() {
             app.cfg.settings.canvas_w = 1280;
             app.cfg.settings.canvas_h = 720;

@@ -192,23 +192,27 @@ fn source_input(
     }
 }
 
-fn scale_chain(prelude: &str, fit: Fit, width: u32, height: u32, fps: u32) -> String {
+fn scale_chain(prelude: &str, fit: Fit, width: u32, height: u32, fps: u32, alpha: bool) -> String {
     let mut chain = String::new();
     if !prelude.is_empty() {
         chain.push_str(prelude);
         chain.push(',');
     }
-    chain.push_str(&format!("fps={fps},format=rgba,"));
+    chain.push_str(&format!("fps={fps},"));
+    if alpha {
+        chain.push_str("format=rgba,");
+    }
+    let pad_color = if alpha { "black@0" } else { "black" };
     match fit {
         Fit::Contain => chain.push_str(&format!(
-            "scale={width}:{height}:force_original_aspect_ratio=decrease:flags=bilinear,\
-             pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black@0"
+            "scale={width}:{height}:force_original_aspect_ratio=decrease:flags=fast_bilinear,\
+             pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color={pad_color}"
         )),
         Fit::Cover => chain.push_str(&format!(
-            "scale={width}:{height}:force_original_aspect_ratio=increase:flags=bilinear,\
+            "scale={width}:{height}:force_original_aspect_ratio=increase:flags=fast_bilinear,\
              crop={width}:{height}"
         )),
-        Fit::Stretch => chain.push_str(&format!("scale={width}:{height}:flags=bilinear")),
+        Fit::Stretch => chain.push_str(&format!("scale={width}:{height}:flags=fast_bilinear")),
     }
     chain.push_str(",setsar=1");
     chain
@@ -356,7 +360,7 @@ pub fn build_record(input: &PlanInput<'_>) -> Result<CapturePlan, String> {
         let source = visible[0];
         let (input_args, prelude) = source_input(source, settings, input.probe, fps)?;
         args.extend(input_args);
-        let mut chain = scale_chain(&prelude, source.fit, canvas_w, canvas_h, fps);
+        let mut chain = scale_chain(&prelude, source.fit, canvas_w, canvas_h, fps, false);
         chain.push_str(",format=yuv420p");
         filters.push(format!("[0:v]{chain}[vout]"));
         video_inputs = 1;
@@ -375,7 +379,7 @@ pub fn build_record(input: &PlanInput<'_>) -> Result<CapturePlan, String> {
             args.extend(input_args);
             let width = even(source.canvas.w.max(16));
             let height = even(source.canvas.h.max(16));
-            let chain = scale_chain(&prelude, source.fit, width, height, fps);
+            let chain = scale_chain(&prelude, source.fit, width, height, fps, true);
             filters.push(format!("[{index}:v]{chain}[src{position}]"));
             filters.push(format!(
                 "[{previous}][src{position}]overlay={}:{}:eof_action=pass[out{position}]",

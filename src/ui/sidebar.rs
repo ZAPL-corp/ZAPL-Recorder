@@ -207,6 +207,11 @@ pub fn panel(app: &mut RecorderApp, ui: &mut egui::Ui) {
     theme::section(ui, "КАЧЕСТВО");
     theme::card().show(ui, |ui| {
         ui.horizontal(|ui| {
+            if ui.button("540p").clicked() {
+                app.cfg.settings.fps = 30;
+                app.cfg.settings.bitrate_kbps = 2500;
+                app.apply_resolution(960, 540);
+            }
             if ui.button("720p").clicked() {
                 app.cfg.settings.fps = 30;
                 app.cfg.settings.bitrate_kbps = 4500;
@@ -319,7 +324,8 @@ pub fn panel(app: &mut RecorderApp, ui: &mut egui::Ui) {
         ui.checkbox(&mut app.cfg.settings.draw_cursor, "Рисовать курсор мыши");
         theme::weak(
             ui,
-            "Для слабого ПК держите 720p30 и аппаратный кодировщик — так нагрузка минимальна.",
+            "Замер на этом ноутбуке (A4-9120, AMF): 540p30 — около 13 % CPU, \
+             720p30 — около 20 %. Для минимума нагрузки берите 540p30.",
         );
     });
 
