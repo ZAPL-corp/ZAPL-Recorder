@@ -1,9 +1,9 @@
-//! Панель источников сцены и их свойств.
+//! Источники сцены и их свойства.
 
 use eframe::egui::{self, RichText};
 
 use crate::app::{Confirm, RecorderApp};
-use crate::model::{CanvasRect, Id, SourceKind};
+use crate::model::{CanvasRect, Fit, Id, Source, SourceKind};
 use crate::ui::{theme, TEXT_WEAK};
 
 pub fn panel(app: &mut RecorderApp, ui: &mut egui::Ui) {
@@ -23,8 +23,6 @@ pub fn panel(app: &mut RecorderApp, ui: &mut egui::Ui) {
                 app.confirm = Some(Confirm::Source(id));
             }
         }
-    });
-    ui.horizontal(|ui| {
         if ui.button("Выше").clicked() {
             if let Some(id) = app.selected_source {
                 app.move_source(id, -1);
@@ -38,7 +36,6 @@ pub fn panel(app: &mut RecorderApp, ui: &mut egui::Ui) {
     });
 
     ui.add_space(4.0);
-
     let sources: Vec<(Id, String, bool, SourceKind)> = app
         .cfg
         .active_scene()
@@ -54,7 +51,7 @@ pub fn panel(app: &mut RecorderApp, ui: &mut egui::Ui) {
     if sources.is_empty() {
         theme::weak(
             ui,
-            "Источников нет. Начните с «Захват экрана» или добавьте окно/браузер.",
+            "Источников нет. Добавьте «Захват экрана» для рабочего стола или «Игра / окно».",
         );
     }
 
@@ -73,9 +70,7 @@ pub fn panel(app: &mut RecorderApp, ui: &mut egui::Ui) {
             });
         });
     }
-
-    ui.add_space(2.0);
-    theme::weak(ui, "Первый источник в списке — верхний слой композиции.");
+    theme::weak(ui, "Первый источник в списке — верхний слой.");
 
     ui.add_space(6.0);
     ui.separator();
@@ -96,16 +91,13 @@ pub fn panel(app: &mut RecorderApp, ui: &mut egui::Ui) {
     properties(app, ui, &mut draft, id);
 }
 
-fn properties(app: &mut RecorderApp, ui: &mut egui::Ui, draft: &mut crate::model::Source, id: Id) {
+fn properties(app: &mut RecorderApp, ui: &mut egui::Ui, draft: &mut Source, id: Id) {
     let mut changed = false;
     let (canvas_w, canvas_h) = (app.cfg.settings.canvas_w, app.cfg.settings.canvas_h);
 
     theme::section(ui, "СВОЙСТВА ИСТОЧНИКА");
     ui.horizontal(|ui| {
-        ui.add_sized(
-            [64.0, 18.0],
-            egui::Label::new(RichText::new("Название").small().color(TEXT_WEAK)),
-        );
+        ui.label(RichText::new("Название").small().color(TEXT_WEAK));
         let mut name = draft.name.clone();
         if ui
             .add_sized(
@@ -145,23 +137,49 @@ fn properties(app: &mut RecorderApp, ui: &mut egui::Ui, draft: &mut crate::model
             });
             theme::weak(
                 ui,
-                "На Windows с DXGI источник берёт кадры напрямую с GPU, без нагрузки на CPU.",
+                "DXGI снимает кадры с GPU. Такой источник почти не нагружает процессор.",
             );
         }
         SourceKind::Window => {
-            ui.label(
-                RichText::new("Заголовок окна (достаточно части)")
-                    .small()
-                    .color(TEXT_WEAK),
-            );
+            ui.label(RichText::new("Заголовок окна").small().color(TEXT_WEAK));
             let mut target = draft.target.clone();
             if ui.text_edit_singleline(&mut target).changed() {
                 draft.target = target;
                 changed = true;
             }
+            ui.horizontal(|ui| {
+                if ui.button("Обновить список").clicked() {
+                    app.refresh_windows();
+                }
+                if ui.button("CS 1.6").clicked() {
+                    draft.target = "Counter-Strike".to_string();
+                    changed = true;
+                    app.toast(
+                        "Для CS 1.6 включите оконный режим (Windowed) — так захват стабильнее.",
+                        false,
+                    );
+                }
+            });
+            let windows = app.windows.clone();
+            egui::ComboBox::from_id_salt("window_pick")
+                .width(ui.available_width())
+                .selected_text(if draft.target.is_empty() {
+                    "выбрать окно…".to_string()
+                } else {
+                    draft.target.clone()
+                })
+                .show_ui(ui, |ui| {
+                    for title in windows {
+                        if ui.selectable_label(draft.target == title, &title).clicked() {
+                            draft.target = title.clone();
+                            changed = true;
+                        }
+                    }
+                });
             theme::weak(
                 ui,
-                "Windows: окно можно перекрывать. Linux: нужен xdotool и видимое окно.",
+                "Окно должно быть видимым и не свёрнутым. Полноэкранный DirectDraw может \
+                 давать чёрный кадр — используйте оконный режим.",
             );
         }
         SourceKind::Browser => {
@@ -172,23 +190,35 @@ fn properties(app: &mut RecorderApp, ui: &mut egui::Ui, draft: &mut crate::model
                 changed = true;
             }
             ui.horizontal(|ui| {
-                if ui.button("Открыть окно браузера").clicked() {
+                if ui.button("Открыть в браузере").clicked() {
                     app.open_browser_for(draft);
                 }
-                theme::weak(ui, "окно встанет в регион ниже");
+                theme::weak(ui, "окно поставьте в область ниже");
             });
             theme::weak(
                 ui,
-                "Захватывается область экрана: держите окно браузера открытым и не перекрывайте.",
+                "Снимается область рабочего стола. Держите окно браузера на этом месте и \
+                 не перекрывайте другими окнами.",
             );
         }
         SourceKind::Image => {
             ui.label(RichText::new("Файл PNG/JPG").small().color(TEXT_WEAK));
-            let mut target = draft.target.clone();
-            if ui.text_edit_singleline(&mut target).changed() {
-                draft.target = target;
-                changed = true;
-            }
+            ui.horizontal(|ui| {
+                let mut target = draft.target.clone();
+                if ui.text_edit_singleline(&mut target).changed() {
+                    draft.target = target;
+                    changed = true;
+                }
+                if ui.button("Файл…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Изображения", &["png", "jpg", "jpeg", "webp"])
+                        .pick_file()
+                    {
+                        draft.target = path.to_string_lossy().to_string();
+                        changed = true;
+                    }
+                }
+            });
         }
     }
 
@@ -203,6 +233,22 @@ fn properties(app: &mut RecorderApp, ui: &mut egui::Ui, draft: &mut crate::model
         changed |= drag_u(ui, "В", &mut draft.canvas.h, 16..=8192);
     });
     ui.horizontal(|ui| {
+        ui.label(RichText::new("Масштаб").small().color(TEXT_WEAK));
+        let mut fit = draft.fit;
+        egui::ComboBox::from_id_salt("source_fit")
+            .width(120.0)
+            .selected_text(fit.label())
+            .show_ui(ui, |ui| {
+                for value in Fit::ALL {
+                    ui.selectable_value(&mut fit, value, value.label());
+                }
+            });
+        if fit != draft.fit {
+            draft.fit = fit;
+            changed = true;
+        }
+    });
+    ui.horizontal(|ui| {
         if ui.button("На весь холст").clicked() {
             draft.canvas = CanvasRect::full(canvas_w, canvas_h);
             changed = true;
@@ -214,9 +260,9 @@ fn properties(app: &mut RecorderApp, ui: &mut egui::Ui, draft: &mut crate::model
         }
     });
 
-    if matches!(draft.kind, SourceKind::Window | SourceKind::Browser) {
+    if draft.kind == SourceKind::Browser {
         ui.add_space(6.0);
-        theme::section(ui, "РЕГИОН НА ЭКРАНЕ");
+        theme::section(ui, "ОБЛАСТЬ ЭКРАНА");
         ui.horizontal(|ui| {
             changed |= drag_i(ui, "X", &mut draft.screen.x, -4000..=4000);
             changed |= drag_i(ui, "Y", &mut draft.screen.y, -4000..=4000);
@@ -227,11 +273,10 @@ fn properties(app: &mut RecorderApp, ui: &mut egui::Ui, draft: &mut crate::model
         });
         theme::weak(
             ui,
-            "Область рабочего стола, из которой берутся пиксели для этого источника.",
+            "Куда поставить окно браузера. Ширина и высота должны быть чётными.",
         );
     }
 
-    ui.add_space(4.0);
     let mut visible = draft.visible;
     if ui.checkbox(&mut visible, "Источник видим").changed() {
         draft.visible = visible;
@@ -239,7 +284,7 @@ fn properties(app: &mut RecorderApp, ui: &mut egui::Ui, draft: &mut crate::model
     }
 
     if changed {
-        app.apply_source_draft(id, draft.clone());
+        app.apply_source(id, draft.clone());
     }
 }
 

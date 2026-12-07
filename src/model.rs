@@ -1,12 +1,8 @@
-//! Модуль и записи: сцены, источники, настройки, запись экрана и звук.
+//! Данные приложения: сцены, источники, звук, стрим и настройки записи.
 
 use serde::{Deserialize, Serialize};
 
 pub type Id = u64;
-
-// ---------------------------------------------------------------------------
-// Настройки
-// ---------------------------------------------------------------------------
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
@@ -28,8 +24,8 @@ impl SourceKind {
     pub fn label(self) -> &'static str {
         match self {
             SourceKind::Display => "Захват экрана",
-            SourceKind::Window => "Окно",
-            SourceKind::Browser => "Браузер",
+            SourceKind::Window => "Игра / окно",
+            SourceKind::Browser => "Браузер (область)",
             SourceKind::Image => "Картинка",
         }
     }
@@ -45,20 +41,39 @@ impl SourceKind {
 
     pub fn hint(self) -> &'static str {
         match self {
-            SourceKind::Display => "Захват всего монитора или части экрана (0 — основной монитор).",
+            SourceKind::Display => "Весь монитор через DXGI: минимум нагрузки на CPU.",
             SourceKind::Window => {
-                "Захват окна по заголовку. Окно должно быть видимым и не свёрнуто."
+                "Захват игры или окна по заголовку. Для CS 1.6 включите оконный режим."
             }
             SourceKind::Browser => {
-                "URL, страница открывается в отдельном окне браузера рядом с программой."
+                "Открывает страницу в браузере и снимает выбранную область экрана."
             }
-            SourceKind::Image => "Картинка PNG/JPG — логотип или оверлей поверх композиции.",
+            SourceKind::Image => "PNG/JPG с прозрачностью: логотип, рамка, оверлей.",
         }
     }
 }
 
-/// Создаёт источник экрана: по умолчанию весь монитор, а также область окна
-/// с нужным монитором (целевой регион).
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Fit {
+    #[default]
+    Contain,
+    Cover,
+    Stretch,
+}
+
+impl Fit {
+    pub const ALL: [Fit; 3] = [Fit::Contain, Fit::Cover, Fit::Stretch];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Fit::Contain => "Вписать",
+            Fit::Cover => "Заполнить",
+            Fit::Stretch => "Растянуть",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug)]
 #[serde(default)]
 pub struct ScreenRect {
@@ -73,13 +88,12 @@ impl Default for ScreenRect {
         Self {
             x: 0,
             y: 0,
-            w: 1280,
-            h: 720,
+            w: 800,
+            h: 600,
         }
     }
 }
 
-/// Размер и положение области на холсте compositing.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug)]
 #[serde(default)]
 pub struct CanvasRect {
@@ -118,10 +132,13 @@ pub struct Source {
     pub name: String,
     pub kind: SourceKind,
     pub visible: bool,
-    /// Монитор, окно по заголовку, URL или файл картинки/логотипа.
+    /// Монитор, заголовок окна, URL или путь к картинке.
     pub target: String,
+    /// Положение и размер источника на холсте.
     pub canvas: CanvasRect,
+    /// Область рабочего стола для браузера.
     pub screen: ScreenRect,
+    pub fit: Fit,
 }
 
 impl Default for Source {
@@ -131,9 +148,10 @@ impl Default for Source {
             name: String::new(),
             kind: SourceKind::Display,
             visible: true,
-            target: String::new(),
+            target: "0".to_string(),
             canvas: CanvasRect::default(),
             screen: ScreenRect::default(),
+            fit: Fit::Contain,
         }
     }
 }
@@ -151,12 +169,24 @@ impl Source {
         }
     }
 
-    pub fn of_kind(id: Id, kind: SourceKind) -> Self {
+    pub fn of_kind(id: Id, kind: SourceKind, canvas_w: u32, canvas_h: u32) -> Self {
         let (name, target) = match kind {
             SourceKind::Display => ("Захват экрана".to_string(), "0".to_string()),
-            SourceKind::Window => ("Окно".to_string(), String::new()),
+            SourceKind::Window => ("Игра / окно".to_string(), String::new()),
             SourceKind::Browser => ("Браузер".to_string(), "https://example.com".to_string()),
             SourceKind::Image => ("Картинка".to_string(), String::new()),
+        };
+        let canvas = if kind == SourceKind::Display {
+            CanvasRect::full(canvas_w, canvas_h)
+        } else {
+            let w = (canvas_w / 2).max(320);
+            let h = (canvas_h / 2).max(180);
+            CanvasRect {
+                x: ((canvas_w.saturating_sub(w)) / 2) as i32,
+                y: ((canvas_h.saturating_sub(h)) / 2) as i32,
+                w,
+                h,
+            }
         };
         Self {
             id,
@@ -164,7 +194,14 @@ impl Source {
             kind,
             visible: true,
             target,
-            ..Default::default()
+            canvas,
+            screen: ScreenRect {
+                x: 40,
+                y: 40,
+                w: 800,
+                h: 600,
+            },
+            fit: Fit::Contain,
         }
     }
 }
@@ -187,320 +224,46 @@ impl Default for Scene {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Аудио
-// ---------------------------------------------------------------------------
-
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
-#[serde(rename_all = "snake_case")]
-pub enum AudioKind {
-    Mic,
-    Desktop,
-}
-
-impl AudioKind {
-    pub fn label(self) -> &'static str {
-        match self {
-            AudioKind::Mic => "Микрофон",
-            AudioKind::Desktop => "Системный звук",
-        }
-    }
-}
-
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
-pub struct AudioSource {
-    pub id: Id,
-    pub name: String,
-    pub kind: AudioKind,
-    /// Устройство ввода для ffmpeg: `audio=...` (dshow) или `default` (pulse).
-    pub device: String,
-    pub volume: f32,
-    pub muted: bool,
-    pub enabled: bool,
+pub struct AudioConfig {
+    pub system_enabled: bool,
+    pub system_device: String,
+    pub system_volume: f32,
+    pub mic_enabled: bool,
+    pub mic_device: String,
+    pub mic_volume: f32,
 }
 
-impl Default for AudioSource {
+impl Default for AudioConfig {
     fn default() -> Self {
         Self {
-            id: 0,
-            name: "Микрофон".to_string(),
-            kind: AudioKind::Mic,
-            device: String::new(),
-            volume: 1.0,
-            muted: false,
-            enabled: false,
+            system_enabled: true,
+            system_device: String::new(),
+            system_volume: 0.9,
+            mic_enabled: false,
+            mic_device: String::new(),
+            mic_volume: 1.0,
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// Пресеты режимов записи и стрима
-// ---------------------------------------------------------------------------
-
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
-#[serde(rename_all = "snake_case")]
-pub enum Mode {
-    Game,
-    Work,
-    WorkStream,
-    GameStream,
-    Ai,
-    AiStream,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct ModePreset {
-    pub width: u32,
-    pub height: u32,
-    pub fps: u32,
-    pub bitrate_kbps: u32,
-    pub x264_preset: &'static str,
-    pub tune: Option<&'static str>,
-}
-
-impl Mode {
-    pub const ALL: [Mode; 6] = [
-        Mode::Game,
-        Mode::Work,
-        Mode::WorkStream,
-        Mode::GameStream,
-        Mode::Ai,
-        Mode::AiStream,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Mode::Game => "Запись игры",
-            Mode::Work => "Запись работы",
-            Mode::WorkStream => "Стрим работы",
-            Mode::GameStream => "Стрим игры",
-            Mode::Ai => "Запись ИИ",
-            Mode::AiStream => "Стрим ИИ",
-        }
-    }
-
-    pub fn hint(self) -> &'static str {
-        match self {
-            Mode::Game => "1080p60, быстрое кодирование, низкая задержка для динамичных игр.",
-            Mode::Work => {
-                "720p30, статичный текст: tune stillimage, низкий битрейт для слабого CPU."
-            }
-            Mode::WorkStream => "900p30, 3 500 кбит/с — стабильно на слабом интернете.",
-            Mode::GameStream => "1080p60, 6 000 кбит/с, ключевой кадр 2 секунды.",
-            Mode::Ai => "1080p30, текст и таблицы, долгие сессии скринкастов нейросетей.",
-            Mode::AiStream => "1080p30, 5 000 кбит/с — скринкаст нейросетей.",
-        }
-    }
-
-    fn preset(self) -> ModePreset {
-        // Оптимизировано для слабого железа (AMD A4-9120 + Radeon R3, 2 ядра):
-        // 720p по умолчанию, preset ultrafast, низкий битрейт.
-        match self {
-            Mode::Game => ModePreset {
-                width: 1280,
-                height: 720,
-                fps: 60,
-                bitrate_kbps: 4_000,
-                x264_preset: "ultrafast",
-                tune: None,
-            },
-            Mode::Work => ModePreset {
-                width: 1280,
-                height: 720,
-                fps: 30,
-                bitrate_kbps: 2_500,
-                x264_preset: "ultrafast",
-                tune: Some("stillimage"),
-            },
-            Mode::WorkStream => ModePreset {
-                width: 960,
-                height: 540,
-                fps: 30,
-                bitrate_kbps: 2_000,
-                x264_preset: "ultrafast",
-                tune: Some("stillimage"),
-            },
-            Mode::GameStream => ModePreset {
-                width: 1280,
-                height: 720,
-                fps: 30,
-                bitrate_kbps: 3_000,
-                x264_preset: "ultrafast",
-                tune: None,
-            },
-            Mode::Ai => ModePreset {
-                width: 1280,
-                height: 720,
-                fps: 30,
-                bitrate_kbps: 3_000,
-                x264_preset: "ultrafast",
-                tune: Some("stillimage"),
-            },
-            Mode::AiStream => ModePreset {
-                width: 1280,
-                height: 720,
-                fps: 30,
-                bitrate_kbps: 2_500,
-                x264_preset: "ultrafast",
-                tune: Some("stillimage"),
-            },
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Кодировщики, контейнеры, способы захвата
-// ---------------------------------------------------------------------------
-
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
-#[serde(rename_all = "snake_case")]
-pub enum Encoder {
-    X264,
-    Nvenc,
-    Qsv,
-    Amf,
-    Vaapi,
-}
-
-impl Encoder {
-    pub const ALL: [Encoder; 5] = [
-        Encoder::X264,
-        Encoder::Nvenc,
-        Encoder::Qsv,
-        Encoder::Amf,
-        Encoder::Vaapi,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Encoder::X264 => "x264 (CPU)",
-            Encoder::Nvenc => "NVIDIA NVENC",
-            Encoder::Qsv => "Intel Quick Sync",
-            Encoder::Amf => "AMD AMF",
-            Encoder::Vaapi => "VAAPI (Linux)",
-        }
-    }
-
-    pub fn codec(self) -> &'static str {
-        match self {
-            Encoder::X264 => "libx264",
-            Encoder::Nvenc => "h264_nvenc",
-            Encoder::Qsv => "h264_qsv",
-            Encoder::Amf => "h264_amf",
-            Encoder::Vaapi => "h264_vaapi",
-        }
-    }
-
-    pub fn hint(self) -> &'static str {
-        match self {
-            Encoder::X264 => "Нагрузка на процессор. Для слабого CPU используйте preset ultrafast.",
-            Encoder::Nvenc => "Аппаратный кодировщик NVIDIA, почти без нагрузки на CPU.",
-            Encoder::Qsv => "Intel Quick Sync, кодирование на видеоядре.",
-            Encoder::Amf => "AMD AMF, кодирование на видеоядре Adrenalin.",
-            Encoder::Vaapi => "Linux, /dev/dri/renderD128, ffmpeg с VAAPI.",
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
-#[serde(rename_all = "snake_case")]
-pub enum Container {
-    Mkv,
-    Mp4,
-}
-
-impl Container {
-    pub fn label(self) -> &'static str {
-        match self {
-            Container::Mkv => "MKV (устойчив к обрыву записи)",
-            Container::Mp4 => "MP4 (быстро открывается после записи)",
-        }
-    }
-
-    pub fn ext(self) -> &'static str {
-        match self {
-            Container::Mkv => "mkv",
-            Container::Mp4 => "mp4",
-        }
-    }
-
-    pub fn muxer(self) -> &'static str {
-        match self {
-            Container::Mkv => "matroska",
-            Container::Mp4 => "mp4",
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
-#[serde(rename_all = "snake_case")]
-pub enum CaptureEngine {
-    Auto,
-    Dxgi,
-    Gdi,
-    X11,
-}
-
-impl CaptureEngine {
-    pub const ALL: [CaptureEngine; 4] = [
-        CaptureEngine::Auto,
-        CaptureEngine::Dxgi,
-        CaptureEngine::Gdi,
-        CaptureEngine::X11,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            CaptureEngine::Auto => "Авто",
-            CaptureEngine::Dxgi => "DXGI Desktop Duplication (GPU)",
-            CaptureEngine::Gdi => "GDI (больше нагрузки на процессор)",
-            CaptureEngine::X11 => "X11 / XShm",
-        }
-    }
-
-    pub fn hint(self) -> &'static str {
-        match self {
-            CaptureEngine::Auto => {
-                "DXGI, если ffmpeg его поддерживает, иначе GDI. Под Linux — X11."
-            }
-            CaptureEngine::Dxgi => "Без нагрузки на процессор, кадры с GPU (Windows).",
-            CaptureEngine::Gdi => "Нагрузка на процессор, работает на любом железе.",
-            CaptureEngine::X11 => "Linux через X11. Wayland работает только через XWayland.",
-        }
-    }
-
-    pub fn applies_to_os(self) -> bool {
-        if cfg!(windows) {
-            !matches!(self, CaptureEngine::X11)
-        } else {
-            !matches!(self, CaptureEngine::Dxgi | CaptureEngine::Gdi)
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Platform {
+    #[default]
     Twitch,
     YouTube,
-    Kick,
     Custom,
 }
 
 impl Platform {
-    pub const ALL: [Platform; 4] = [
-        Platform::Twitch,
-        Platform::YouTube,
-        Platform::Kick,
-        Platform::Custom,
-    ];
+    pub const ALL: [Platform; 3] = [Platform::Twitch, Platform::YouTube, Platform::Custom];
 
     pub fn label(self) -> &'static str {
         match self {
             Platform::Twitch => "Twitch",
             Platform::YouTube => "YouTube",
-            Platform::Kick => "Kick",
             Platform::Custom => "Свой RTMP",
         }
     }
@@ -509,7 +272,6 @@ impl Platform {
         match self {
             Platform::Twitch => "rtmp://live.twitch.tv/app",
             Platform::YouTube => "rtmp://a.rtmp.youtube.com/live2",
-            Platform::Kick => "rtmp://fa723fc1b171.global-contribute.live-video.net/app",
             Platform::Custom => "",
         }
     }
@@ -517,45 +279,125 @@ impl Platform {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
-pub struct StreamTarget {
-    pub id: Id,
+pub struct StreamConfig {
     pub platform: Platform,
-    pub name: String,
     pub url: String,
     pub key: String,
 }
 
-impl Default for StreamTarget {
+impl Default for StreamConfig {
     fn default() -> Self {
         Self {
-            id: 0,
             platform: Platform::Twitch,
-            name: "Twitch".to_string(),
             url: Platform::Twitch.default_url().to_string(),
             key: String::new(),
         }
     }
 }
 
-impl StreamTarget {
+impl StreamConfig {
     pub fn ingest(&self) -> String {
-        let base = self.url.trim().trim_end_matches('/');
-        let key = self.key.trim();
-        if key.is_empty() {
-            base.to_string()
+        let url = self.url.trim().trim_end_matches('/');
+        let key = self.key.trim().trim_start_matches('/');
+        if url.is_empty() {
+            key.to_string()
+        } else if key.is_empty() {
+            url.to_string()
         } else {
-            format!("{base}/{key}")
+            format!("{url}/{key}")
         }
     }
 
     pub fn masked_key(&self) -> String {
         let key = self.key.trim();
         if key.is_empty() {
-            "Ключ не задан".to_string()
-        } else if key.len() <= 8 {
-            "·".repeat(key.len())
+            "ключ не задан".to_string()
+        } else if key.chars().count() <= 8 {
+            "•".repeat(key.chars().count())
         } else {
-            format!("{}····{}", &key[..4], &key[key.len() - 4..])
+            let start: String = key.chars().take(3).collect();
+            let end: String = key
+                .chars()
+                .rev()
+                .take(3)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            format!("{start}•••{end}")
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EncoderChoice {
+    #[default]
+    Auto,
+    Amf,
+    Nvenc,
+    Qsv,
+    X264,
+}
+
+impl EncoderChoice {
+    pub const ALL: [EncoderChoice; 5] = [
+        EncoderChoice::Auto,
+        EncoderChoice::Amf,
+        EncoderChoice::Nvenc,
+        EncoderChoice::Qsv,
+        EncoderChoice::X264,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            EncoderChoice::Auto => "Авто (аппаратный)",
+            EncoderChoice::Amf => "AMD AMF",
+            EncoderChoice::Nvenc => "NVIDIA NVENC",
+            EncoderChoice::Qsv => "Intel Quick Sync",
+            EncoderChoice::X264 => "x264 (CPU)",
+        }
+    }
+
+    pub fn codec(self) -> &'static str {
+        match self {
+            EncoderChoice::Amf => "h264_amf",
+            EncoderChoice::Nvenc => "h264_nvenc",
+            EncoderChoice::Qsv => "h264_qsv",
+            EncoderChoice::X264 | EncoderChoice::Auto => "libx264",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Container {
+    Mkv,
+    #[default]
+    Mp4,
+}
+
+impl Container {
+    pub const ALL: [Container; 2] = [Container::Mp4, Container::Mkv];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Container::Mp4 => "MP4",
+            Container::Mkv => "MKV (устойчив к обрыву)",
+        }
+    }
+
+    pub fn ext(self) -> &'static str {
+        match self {
+            Container::Mp4 => "mp4",
+            Container::Mkv => "mkv",
+        }
+    }
+
+    pub fn muxer(self) -> &'static str {
+        match self {
+            Container::Mp4 => "mp4",
+            Container::Mkv => "matroska",
         }
     }
 }
@@ -563,70 +405,152 @@ impl StreamTarget {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Settings {
-    pub mode: Mode,
     pub canvas_w: u32,
     pub canvas_h: u32,
     pub fps: u32,
     pub bitrate_kbps: u32,
-    pub encoder: Encoder,
-    pub x264_preset: String,
-    pub container: Container,
-    pub capture_engine: CaptureEngine,
-    pub preview_enabled: bool,
-    pub output_dir: String,
-    pub audio_bitrate_kbps: u32,
     pub keyframe_sec: u32,
-    pub stream_targets: Vec<StreamTarget>,
-    pub active_target: Option<Id>,
+    pub encoder: EncoderChoice,
+    pub container: Container,
+    pub output_dir: String,
+    pub preview_enabled: bool,
+    pub draw_cursor: bool,
+    pub ffmpeg_path: String,
+    pub audio: AudioConfig,
+    pub stream: StreamConfig,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        let preset = Mode::Work.preset();
         Self {
-            mode: Mode::Work,
-            canvas_w: preset.width,
-            canvas_h: preset.height,
-            fps: preset.fps,
-            bitrate_kbps: preset.bitrate_kbps,
-            encoder: Encoder::X264,
-            x264_preset: preset.x264_preset.to_string(),
-            container: Container::Mkv,
-            capture_engine: CaptureEngine::Auto,
-            preview_enabled: false,
-            output_dir: default_output_dir(),
-            audio_bitrate_kbps: 128,
+            canvas_w: 1280,
+            canvas_h: 720,
+            fps: 30,
+            bitrate_kbps: 4500,
             keyframe_sec: 2,
-            stream_targets: vec![StreamTarget::default()],
-            active_target: Some(0),
+            encoder: EncoderChoice::Auto,
+            container: Container::Mp4,
+            output_dir: default_output_dir(),
+            preview_enabled: false,
+            draw_cursor: true,
+            ffmpeg_path: String::new(),
+            audio: AudioConfig::default(),
+            stream: StreamConfig::default(),
         }
     }
 }
 
-impl Settings {
-    pub fn active_stream_target(&self) -> Option<&StreamTarget> {
-        let id = self.active_target?;
-        self.stream_targets.iter().find(|t| t.id == id)
-    }
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct Config {
+    pub version: u32,
+    pub settings: Settings,
+    pub scenes: Vec<Scene>,
+    pub active_scene: Id,
+    pub next_id: Id,
+}
 
-    pub fn apply_mode(&mut self, mode: Mode) {
-        let preset = mode.preset();
-        self.mode = mode;
-        self.canvas_w = preset.width;
-        self.canvas_h = preset.height;
-        self.fps = preset.fps;
-        self.bitrate_kbps = preset.bitrate_kbps;
-        self.x264_preset = preset.x264_preset.to_string();
-    }
-
-    pub fn tune(&self) -> Option<&'static str> {
-        self.mode.preset().tune
+impl Default for Config {
+    fn default() -> Self {
+        let settings = Settings::default();
+        let scene_id = 1;
+        let source_id = 2;
+        let scene = Scene {
+            id: scene_id,
+            name: "Рабочий стол".to_string(),
+            sources: vec![Source::display(
+                source_id,
+                settings.canvas_w,
+                settings.canvas_h,
+            )],
+        };
+        Self {
+            version: 1,
+            settings,
+            scenes: vec![scene],
+            active_scene: scene_id,
+            next_id: 3,
+        }
     }
 }
 
+impl Config {
+    pub fn next_id(&mut self) -> Id {
+        let id = self.next_id.max(1);
+        self.next_id = id + 1;
+        id
+    }
+
+    pub fn active_scene(&self) -> Option<&Scene> {
+        self.scenes
+            .iter()
+            .find(|scene| scene.id == self.active_scene)
+            .or_else(|| self.scenes.first())
+    }
+
+    pub fn active_scene_mut(&mut self) -> Option<&mut Scene> {
+        if self
+            .scenes
+            .iter()
+            .any(|scene| scene.id == self.active_scene)
+        {
+            let id = self.active_scene;
+            self.scenes.iter_mut().find(|scene| scene.id == id)
+        } else {
+            let first = self.scenes.first().map(|scene| scene.id)?;
+            self.active_scene = first;
+            self.scenes.iter_mut().find(|scene| scene.id == first)
+        }
+    }
+
+    pub fn normalize(&mut self) {
+        if self.scenes.is_empty() {
+            *self = Config::default();
+            return;
+        }
+        if !self
+            .scenes
+            .iter()
+            .any(|scene| scene.id == self.active_scene)
+        {
+            self.active_scene = self.scenes[0].id;
+        }
+
+        let mut max_id = 0;
+        for scene in &self.scenes {
+            max_id = max_id.max(scene.id);
+            for source in &scene.sources {
+                max_id = max_id.max(source.id);
+            }
+        }
+        self.next_id = self.next_id.max(max_id + 1);
+
+        let s = &mut self.settings;
+        s.canvas_w = even(s.canvas_w.clamp(320, 3840));
+        s.canvas_h = even(s.canvas_h.clamp(240, 2160));
+        s.fps = s.fps.clamp(10, 120);
+        s.bitrate_kbps = s.bitrate_kbps.clamp(500, 50_000);
+        s.keyframe_sec = s.keyframe_sec.clamp(1, 10);
+        s.audio.system_volume = s.audio.system_volume.clamp(0.0, 2.0);
+        s.audio.mic_volume = s.audio.mic_volume.clamp(0.0, 2.0);
+        if s.output_dir.trim().is_empty() {
+            s.output_dir = default_output_dir();
+        }
+        if s.stream.url.trim().is_empty() && s.stream.platform != Platform::Custom {
+            s.stream.url = s.stream.platform.default_url().to_string();
+        }
+    }
+}
+
+pub fn even(value: u32) -> u32 {
+    let value = value.max(2);
+    value & !1
+}
+
 pub fn default_output_dir() -> String {
-    let base = dirs::video_dir()
+    dirs::video_dir()
         .or_else(dirs::home_dir)
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    base.join("ZAPL Recorder").to_string_lossy().to_string()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .to_string_lossy()
+        .to_string()
 }

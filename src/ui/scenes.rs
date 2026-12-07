@@ -1,4 +1,4 @@
-//! Панель сцен.
+//! Список сцен.
 
 use eframe::egui::{self, RichText};
 
@@ -11,22 +11,24 @@ pub fn panel(app: &mut RecorderApp, ui: &mut egui::Ui) {
 
     let mut renamed = false;
     if let Some(scene) = app.cfg.active_scene_mut() {
-        let response = ui.add_sized(
-            [ui.available_width(), 24.0],
-            egui::TextEdit::singleline(&mut scene.name).hint_text("Название сцены"),
-        );
-        if response.changed() {
+        if ui
+            .add_sized(
+                [ui.available_width(), 24.0],
+                egui::TextEdit::singleline(&mut scene.name).hint_text("Название сцены"),
+            )
+            .changed()
+        {
             renamed = true;
         }
     }
     if renamed {
-        app.mark_dirty_light();
+        app.mark_dirty(false);
     }
 
     ui.add_space(4.0);
     egui::ScrollArea::vertical()
         .id_salt("scenes_list")
-        .max_height(168.0)
+        .max_height(150.0)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let scenes: Vec<(Id, String, usize)> = app
@@ -35,9 +37,6 @@ pub fn panel(app: &mut RecorderApp, ui: &mut egui::Ui) {
                 .iter()
                 .map(|scene| (scene.id, scene.name.clone(), scene.sources.len()))
                 .collect();
-            if scenes.is_empty() {
-                theme::weak(ui, "Сцен нет. Добавьте первую.");
-            }
             for (id, name, count) in scenes {
                 let selected = app.cfg.active_scene == id;
                 ui.horizontal(|ui| {
@@ -75,9 +74,4 @@ pub fn panel(app: &mut RecorderApp, ui: &mut egui::Ui) {
             app.move_scene(id, 1);
         }
     });
-    ui.add_space(2.0);
-    theme::weak(
-        ui,
-        "Клик по сцене переключает программу. Первая сцена в списке — верхняя в панели, порядок не влияет на запись.",
-    );
 }

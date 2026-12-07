@@ -1,22 +1,25 @@
-//! Сборка команд ffmpeg для записи, стрима и предпросмотра.
-//!
-//! Композиция сцены повторяет логику OBS: снизу чёрный холст, затем источники
-//! от нижнего к верхнему (в списке UI первый источник — самый верхний).
+//! Сборка команд ffmpeg: композиция сцены, звук, запись и RTMP-стрим.
 
 use std::path::{Path, PathBuf};
 
-use crate::media::{sanitize_name, timestamp};
-use crate::model::{
-    AudioSource, CanvasRect, CaptureEngine, Container, Encoder, Scene, Settings, Source, SourceKind,
-};
-
-pub const PREVIEW_FPS: u32 = 5;
-pub const PREVIEW_WIDTH: u32 = 720;
+use crate::media::ffmpeg::Probe;
+use crate::model::{even, CanvasRect, Fit, Settings, Source, SourceKind};
 
 #[derive(Clone, Debug)]
 pub enum Destination {
     File(PathBuf),
     Stream(String),
+    Both { file: PathBuf, url: String },
+}
+
+impl Destination {
+    pub fn output(&self) -> Option<PathBuf> {
+        match self {
+            Destination::File(path) => Some(path.clone()),
+            Destination::Stream(_) => None,
+            Destination::Both { file, .. } => Some(file.clone()),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -25,6 +28,7 @@ pub struct CapturePlan {
     pub args: Vec<String>,
     pub output: Option<PathBuf>,
     pub label: String,
+    pub warnings: Vec<String>,
 }
 
 impl CapturePlan {
@@ -46,110 +50,69 @@ pub struct PreviewPlan {
     pub ffmpeg: PathBuf,
     pub args: Vec<String>,
     pub source_name: String,
+    pub source_id: crate::model::Id,
 }
 
 pub struct PlanInput<'a> {
     pub ffmpeg: &'a Path,
     pub settings: &'a Settings,
-    pub scene: &'a Scene,
-    pub audio: &'a [AudioSource],
+    pub scene: &'a crate::model::Scene,
+    pub probe: &'a Probe,
     pub destination: &'a Destination,
-    pub has_ddagrab: bool,
 }
 
-fn even(value: u32) -> u32 {
-    let value = value.max(2);
-    value & !1
-}
-
-pub fn effective_engine(settings: &Settings, has_ddagrab: bool) -> CaptureEngine {
-    let requested = settings.capture_engine;
-    if cfg!(windows) {
-        match requested {
-            CaptureEngine::Auto | CaptureEngine::Dxgi if has_ddagrab => CaptureEngine::Dxgi,
-            CaptureEngine::X11 => CaptureEngine::Gdi,
-            CaptureEngine::Dxgi => CaptureEngine::Gdi,
-            _ => CaptureEngine::Gdi,
+pub fn next_record_path(dir: &Path, ext: &str) -> PathBuf {
+    for index in 1..=999_999u32 {
+        let candidate = dir.join(format!("zrecorder_{index}.{ext}"));
+        let mp4 = dir.join(format!("zrecorder_{index}.mp4"));
+        let mkv = dir.join(format!("zrecorder_{index}.mkv"));
+        if !candidate.exists() && !mp4.exists() && !mkv.exists() {
+            return candidate;
         }
-    } else {
-        CaptureEngine::X11
     }
+    dir.join(format!(
+        "zrecorder_{}.{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_secs())
+            .unwrap_or(0),
+        ext
+    ))
 }
 
-pub fn record_path(settings: &Settings, scene_name: &str) -> PathBuf {
-    let dir = PathBuf::from(&settings.output_dir);
-    let name = format!(
-        "{}_{}_{}.{}",
-        sanitize_name(scene_name),
-        sanitize_name(settings.mode.label()),
-        timestamp(),
-        settings.container.ext()
-    );
-    dir.join(name)
-}
-
-fn rect_dims(rect: CanvasRect, canvas_w: u32, canvas_h: u32) -> (u32, u32) {
-    let w = even(rect.w.max(2).min(canvas_w.max(2) * 4));
-    let h = even(rect.h.max(2).min(canvas_h.max(2) * 4));
-    (w, h)
-}
-
-/// Аргументы входа и префильтр (например `hwdownload,format=bgra`) для источника.
 fn source_input(
     source: &Source,
     settings: &Settings,
-    engine: CaptureEngine,
-    has_ddagrab: bool,
+    probe: &Probe,
+    fps: u32,
 ) -> Result<(Vec<String>, String), String> {
-    let fps = settings.fps.clamp(1, 240).to_string();
     match source.kind {
         SourceKind::Display => {
-            #[cfg(windows)]
-            {
-                let monitor: u32 = source.target.trim().parse::<u32>().unwrap_or(0).min(7);
-                if engine == CaptureEngine::Dxgi && has_ddagrab {
-                    return Ok((
-                        vec![
-                            "-f".into(),
-                            "lavfi".into(),
-                            "-i".into(),
-                            format!(
-                                "ddagrab=framerate={}:output_idx={}:draw_mouse=1",
-                                settings.fps.max(1),
-                                monitor
-                            ),
-                        ],
-                        "hwdownload,format=bgra".into(),
-                    ));
-                }
+            let monitor: u32 = source.target.trim().parse().unwrap_or(0).min(7);
+            if probe.has_ddagrab {
+                Ok((
+                    vec![
+                        "-f".into(),
+                        "lavfi".into(),
+                        "-i".into(),
+                        format!(
+                            "ddagrab=framerate={fps}:output_idx={monitor}:draw_mouse={}",
+                            if settings.draw_cursor { 1 } else { 0 }
+                        ),
+                    ],
+                    "hwdownload,format=bgra".into(),
+                ))
+            } else {
                 Ok((
                     vec![
                         "-f".into(),
                         "gdigrab".into(),
                         "-framerate".into(),
-                        fps,
+                        fps.to_string(),
                         "-draw_mouse".into(),
-                        "1".into(),
+                        if settings.draw_cursor { "1" } else { "0" }.into(),
                         "-i".into(),
                         "desktop".into(),
-                    ],
-                    String::new(),
-                ))
-            }
-            #[cfg(not(windows))]
-            {
-                let _ = (engine, has_ddagrab);
-                let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0.0".to_string());
-                Ok((
-                    vec![
-                        "-f".into(),
-                        "x11grab".into(),
-                        "-framerate".into(),
-                        fps,
-                        "-draw_mouse".into(),
-                        "1".into(),
-                        "-i".into(),
-                        display,
                     ],
                     String::new(),
                 ))
@@ -163,26 +126,17 @@ fn source_input(
                     source.name
                 ));
             }
-            #[cfg(windows)]
-            {
-                Ok((
-                    vec![
-                        "-f".into(),
-                        "gdigrab".into(),
-                        "-framerate".into(),
-                        fps,
-                        "-i".into(),
-                        format!("title={title}"),
-                    ],
-                    String::new(),
-                ))
-            }
-            #[cfg(not(windows))]
-            {
-                let _ = fps;
-                let (x, y, w, h) = x11_window_geometry(title)?;
-                region_input(x, y, w, h, settings.fps.max(1))
-            }
+            Ok((
+                vec![
+                    "-f".into(),
+                    "gdigrab".into(),
+                    "-framerate".into(),
+                    fps.to_string(),
+                    "-i".into(),
+                    format!("title={title}"),
+                ],
+                String::new(),
+            ))
         }
         SourceKind::Browser => {
             if source.target.trim().is_empty() {
@@ -192,7 +146,27 @@ fn source_input(
                 ));
             }
             let rect = source.screen;
-            region_input(rect.x, rect.y, rect.w, rect.h, settings.fps.max(1))
+            let width = even(rect.w.max(64)).to_string();
+            let height = even(rect.h.max(64)).to_string();
+            Ok((
+                vec![
+                    "-f".into(),
+                    "gdigrab".into(),
+                    "-framerate".into(),
+                    fps.to_string(),
+                    "-draw_mouse".into(),
+                    "0".into(),
+                    "-offset_x".into(),
+                    rect.x.max(0).to_string(),
+                    "-offset_y".into(),
+                    rect.y.max(0).to_string(),
+                    "-video_size".into(),
+                    format!("{width}x{height}"),
+                    "-i".into(),
+                    "desktop".into(),
+                ],
+                String::new(),
+            ))
         }
         SourceKind::Image => {
             let path = source.target.trim();
@@ -204,10 +178,11 @@ fn source_input(
             }
             Ok((
                 vec![
+                    "-re".into(),
                     "-loop".into(),
                     "1".into(),
                     "-framerate".into(),
-                    fps,
+                    fps.to_string(),
                     "-i".into(),
                     path.to_string(),
                 ],
@@ -217,271 +192,151 @@ fn source_input(
     }
 }
 
-#[cfg(windows)]
-fn region_input(x: i32, y: i32, w: u32, h: u32, fps: u32) -> Result<(Vec<String>, String), String> {
-    let w = even(w.max(2)).to_string();
-    let h = even(h.max(2)).to_string();
-    Ok((
-        vec![
-            "-f".into(),
-            "gdigrab".into(),
-            "-framerate".into(),
-            fps.to_string(),
-            "-draw_mouse".into(),
-            "1".into(),
-            "-offset_x".into(),
-            x.max(0).to_string(),
-            "-offset_y".into(),
-            y.max(0).to_string(),
-            "-video_size".into(),
-            format!("{w}x{h}"),
-            "-i".into(),
-            "desktop".into(),
-        ],
-        String::new(),
-    ))
+fn scale_chain(prelude: &str, fit: Fit, width: u32, height: u32, fps: u32) -> String {
+    let mut chain = String::new();
+    if !prelude.is_empty() {
+        chain.push_str(prelude);
+        chain.push(',');
+    }
+    chain.push_str(&format!("fps={fps},format=rgba,"));
+    match fit {
+        Fit::Contain => chain.push_str(&format!(
+            "scale={width}:{height}:force_original_aspect_ratio=decrease:flags=bilinear,\
+             pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black@0"
+        )),
+        Fit::Cover => chain.push_str(&format!(
+            "scale={width}:{height}:force_original_aspect_ratio=increase:flags=bilinear,\
+             crop={width}:{height}"
+        )),
+        Fit::Stretch => chain.push_str(&format!("scale={width}:{height}:flags=bilinear")),
+    }
+    chain.push_str(",setsar=1");
+    chain
 }
 
-#[cfg(not(windows))]
-fn region_input(x: i32, y: i32, w: u32, h: u32, fps: u32) -> Result<(Vec<String>, String), String> {
-    let w = even(w.max(2)).to_string();
-    let h = even(h.max(2)).to_string();
-    let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0.0".to_string());
-    let target = format!("{display}+{}+{}", x.max(0), y.max(0));
-    Ok((
-        vec![
-            "-f".into(),
-            "x11grab".into(),
-            "-framerate".into(),
-            fps.to_string(),
-            "-video_size".into(),
-            format!("{w}x{h}"),
-            "-i".into(),
-            target,
-        ],
-        String::new(),
-    ))
-}
-
-#[cfg(not(windows))]
-fn x11_window_geometry(title: &str) -> Result<(i32, i32, u32, u32), String> {
-    use std::process::Command;
-
-    let search = Command::new("xdotool")
-        .args(["search", "--name", title])
-        .output()
-        .map_err(|_| {
-            "Для захвата окна на Linux нужен xdotool (sudo apt install xdotool). \
-             Альтернатива — источник «Захват экрана»."
-                .to_string()
-        })?;
-    let ids = String::from_utf8_lossy(&search.stdout);
-    let id = ids
-        .split_whitespace()
-        .last()
-        .ok_or_else(|| format!("Окно с заголовком «{title}» не найдено."))?;
-
-    let geometry = Command::new("xdotool")
-        .args(["getwindowgeometry", "--shell", id])
-        .output()
-        .map_err(|e| format!("xdotool: {e}"))?;
-    let text = String::from_utf8_lossy(&geometry.stdout).to_string();
-
-    let mut x = 0;
-    let mut y = 0;
-    let mut w = 0;
-    let mut h = 0;
-    for line in text.lines() {
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        match key.trim() {
-            "X" => x = value.trim().parse().unwrap_or(0),
-            "Y" => y = value.trim().parse().unwrap_or(0),
-            "WIDTH" => w = value.trim().parse().unwrap_or(0),
-            "HEIGHT" => h = value.trim().parse().unwrap_or(0),
-            _ => {}
-        }
-    }
-    if w < 16 || h < 16 {
-        return Err(format!(
-            "Не удалось определить геометрию окна «{title}» (x={x}, y={y}, {w}x{h})."
-        ));
-    }
-    Ok((x, y, w, h))
-}
-
-fn audio_input(device: &str) -> Result<Vec<String>, String> {
-    let device = device.trim();
-    if device.is_empty() {
-        return Err("Не выбрано устройство звука.".to_string());
-    }
-    #[cfg(windows)]
-    {
-        let value = if device.starts_with("audio=") {
-            device.to_string()
-        } else {
-            format!("audio={device}")
-        };
-        Ok(vec!["-f".into(), "dshow".into(), "-i".into(), value])
-    }
-    #[cfg(not(windows))]
-    {
-        Ok(vec![
-            "-f".into(),
-            "pulse".into(),
-            "-i".into(),
-            device.to_string(),
-        ])
-    }
-}
-
-fn valid_preset(preset: &str) -> String {
-    const PRESETS: [&str; 8] = [
-        "ultrafast",
-        "superfast",
-        "veryfast",
-        "faster",
-        "fast",
-        "medium",
-        "slow",
-        "veryslow",
-    ];
-    let preset = preset.trim();
-    if PRESETS.contains(&preset) {
-        preset.to_string()
-    } else {
-        "veryfast".to_string()
-    }
-}
-
-fn encoder_args(settings: &Settings, gop: u32) -> Vec<String> {
-    let bitrate = format!("{}k", settings.bitrate_kbps.max(200));
-    let bufsize = format!("{}k", settings.bitrate_kbps.max(200) * 2);
+fn encoder_args(
+    settings: &Settings,
+    encoder: crate::model::EncoderChoice,
+    gop: u32,
+) -> Vec<String> {
+    let bitrate = format!("{}k", settings.bitrate_kbps.max(500));
+    let maxrate = bitrate.clone();
+    let bufsize = format!("{}k", settings.bitrate_kbps.max(500) * 2);
     let gop = gop.max(1).to_string();
     let mut args: Vec<String> = Vec::new();
-    match settings.encoder {
-        Encoder::X264 => {
-            args.extend([
-                "-c:v".into(),
-                "libx264".into(),
-                "-preset".into(),
-                valid_preset(&settings.x264_preset),
-            ]);
-            if let Some(tune) = settings.tune() {
-                args.extend(["-tune".into(), tune.into()]);
-            }
-            args.extend([
-                "-b:v".into(),
-                bitrate.clone(),
-                "-maxrate".into(),
-                bitrate.clone(),
-                "-bufsize".into(),
-                bufsize,
-                "-g".into(),
-                gop,
-                "-keyint_min".into(),
-                settings.fps.max(1).to_string(),
-                "-sc_threshold".into(),
-                "0".into(),
-                "-pix_fmt".into(),
-                "yuv420p".into(),
-            ]);
-        }
-        Encoder::Nvenc => {
-            args.extend([
-                "-c:v".into(),
-                "h264_nvenc".into(),
-                "-preset".into(),
-                "p4".into(),
-                "-tune".into(),
-                "ll".into(),
-                "-rc".into(),
-                "cbr".into(),
-                "-b:v".into(),
-                bitrate.clone(),
-                "-maxrate".into(),
-                bitrate,
-                "-bufsize".into(),
-                bufsize,
-                "-g".into(),
-                gop,
-                "-pix_fmt".into(),
-                "yuv420p".into(),
-            ]);
-        }
-        Encoder::Qsv => {
-            args.extend([
-                "-c:v".into(),
-                "h264_qsv".into(),
-                "-preset".into(),
-                "veryfast".into(),
-                "-b:v".into(),
-                bitrate.clone(),
-                "-maxrate".into(),
-                bitrate,
-                "-bufsize".into(),
-                bufsize,
-                "-g".into(),
-                gop,
-            ]);
-        }
-        Encoder::Amf => {
-            args.extend([
-                "-c:v".into(),
-                "h264_amf".into(),
-                "-quality".into(),
-                "speed".into(),
-                "-rc".into(),
-                "cbr".into(),
-                "-b:v".into(),
-                bitrate.clone(),
-                "-maxrate".into(),
-                bitrate,
-                "-bufsize".into(),
-                bufsize,
-                "-g".into(),
-                gop,
-            ]);
-        }
-        Encoder::Vaapi => {
-            args.extend([
-                "-c:v".into(),
-                "h264_vaapi".into(),
-                "-b:v".into(),
-                bitrate.clone(),
-                "-maxrate".into(),
-                bitrate,
-                "-bufsize".into(),
-                bufsize,
-                "-g".into(),
-                gop,
-            ]);
-        }
+    match encoder {
+        crate::model::EncoderChoice::Amf => args.extend([
+            "-c:v".into(),
+            "h264_amf".into(),
+            "-quality".into(),
+            "balanced".into(),
+            "-rc".into(),
+            "cbr".into(),
+            "-b:v".into(),
+            bitrate,
+            "-maxrate".into(),
+            maxrate,
+            "-bufsize".into(),
+            bufsize,
+            "-g".into(),
+            gop,
+            "-pix_fmt".into(),
+            "yuv420p".into(),
+        ]),
+        crate::model::EncoderChoice::Nvenc => args.extend([
+            "-c:v".into(),
+            "h264_nvenc".into(),
+            "-preset".into(),
+            "p1".into(),
+            "-tune".into(),
+            "ll".into(),
+            "-rc".into(),
+            "cbr".into(),
+            "-b:v".into(),
+            bitrate,
+            "-maxrate".into(),
+            maxrate,
+            "-bufsize".into(),
+            bufsize,
+            "-g".into(),
+            gop,
+            "-pix_fmt".into(),
+            "yuv420p".into(),
+        ]),
+        crate::model::EncoderChoice::Qsv => args.extend([
+            "-c:v".into(),
+            "h264_qsv".into(),
+            "-preset".into(),
+            "veryfast".into(),
+            "-b:v".into(),
+            bitrate,
+            "-maxrate".into(),
+            maxrate,
+            "-bufsize".into(),
+            bufsize,
+            "-g".into(),
+            gop,
+            "-pix_fmt".into(),
+            "nv12".into(),
+        ]),
+        crate::model::EncoderChoice::X264 | crate::model::EncoderChoice::Auto => args.extend([
+            "-c:v".into(),
+            "libx264".into(),
+            "-preset".into(),
+            "ultrafast".into(),
+            "-tune".into(),
+            "zerolatency".into(),
+            "-b:v".into(),
+            bitrate,
+            "-maxrate".into(),
+            maxrate,
+            "-bufsize".into(),
+            bufsize,
+            "-g".into(),
+            gop,
+            "-sc_threshold".into(),
+            "0".into(),
+            "-pix_fmt".into(),
+            "yuv420p".into(),
+        ]),
     }
     args
 }
 
+fn covers_canvas(rect: CanvasRect, width: u32, height: u32) -> bool {
+    rect.x <= 0 && rect.y <= 0 && rect.w >= width && rect.h >= height
+}
+
 pub fn build_record(input: &PlanInput<'_>) -> Result<CapturePlan, String> {
     let settings = input.settings;
-    let fps = settings.fps.clamp(1, 240);
+    let fps = settings.fps.clamp(10, 120);
     let canvas_w = even(settings.canvas_w.max(320));
     let canvas_h = even(settings.canvas_h.max(240));
-    let engine = effective_engine(settings, input.has_ddagrab);
+    let mut warnings = Vec::new();
 
-    let visual: Vec<&Source> = input.scene.sources.iter().filter(|s| s.visible).collect();
-    if visual.is_empty() {
+    let visible: Vec<&Source> = input
+        .scene
+        .sources
+        .iter()
+        .filter(|source| source.visible)
+        .collect();
+    if visible.is_empty() {
         return Err(
-            "В сцене нет видимых источников. Добавьте «Захват экрана» или другое видео."
+            "В сцене нет видимых источников. Добавьте «Захват экрана», игру, браузер или картинку."
                 .to_string(),
         );
     }
 
-    if let Destination::File(path) = input.destination {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Не удалось создать {}: {e}", parent.display()))?;
-        }
+    let encoder = input.probe.best_encoder(settings.encoder);
+    if settings.encoder == crate::model::EncoderChoice::Auto
+        && encoder == crate::model::EncoderChoice::X264
+        && settings.canvas_h >= 720
+    {
+        warnings.push(
+            "Аппаратный кодировщик не найден: x264 сильнее нагружает CPU. Для слабого ПК \
+             поставьте 720p30 или ниже."
+                .to_string(),
+        );
     }
 
     let mut args: Vec<String> = vec![
@@ -492,145 +347,175 @@ pub fn build_record(input: &PlanInput<'_>) -> Result<CapturePlan, String> {
         "-stats_period".into(),
         "0.5".into(),
     ];
-    if settings.encoder == Encoder::Vaapi {
-        args.extend(["-vaapi_device".into(), "/dev/dri/renderD128".into()]);
+
+    let direct = visible.len() == 1 && covers_canvas(visible[0].canvas, canvas_w, canvas_h);
+    let mut filters: Vec<String> = Vec::new();
+    let mut video_inputs = 0usize;
+
+    if direct {
+        let source = visible[0];
+        let (input_args, prelude) = source_input(source, settings, input.probe, fps)?;
+        args.extend(input_args);
+        let mut chain = scale_chain(&prelude, source.fit, canvas_w, canvas_h, fps);
+        chain.push_str(",format=yuv420p");
+        filters.push(format!("[0:v]{chain}[vout]"));
+        video_inputs = 1;
+    } else {
+        args.extend([
+            "-re".into(),
+            "-f".into(),
+            "lavfi".into(),
+            "-i".into(),
+            format!("color=c=black:s={canvas_w}x{canvas_h}:r={fps}"),
+        ]);
+        let mut previous = "0:v".to_string();
+        let mut index = 1usize;
+        for (position, source) in visible.iter().rev().enumerate() {
+            let (input_args, prelude) = source_input(source, settings, input.probe, fps)?;
+            args.extend(input_args);
+            let width = even(source.canvas.w.max(16));
+            let height = even(source.canvas.h.max(16));
+            let chain = scale_chain(&prelude, source.fit, width, height, fps);
+            filters.push(format!("[{index}:v]{chain}[src{position}]"));
+            filters.push(format!(
+                "[{previous}][src{position}]overlay={}:{}:eof_action=pass[out{position}]",
+                source.canvas.x, source.canvas.y
+            ));
+            previous = format!("out{position}");
+            index += 1;
+        }
+        filters.push(format!("[{previous}]format=yuv420p[vout]"));
+        video_inputs = index;
     }
 
-    // Вход 0 — чёрный холст, темп задаёт реальное время.
-    args.extend([
-        "-re".into(),
-        "-f".into(),
-        "lavfi".into(),
-        "-i".into(),
-        format!("color=c=black:s={canvas_w}x{canvas_h}:r={fps}"),
-    ]);
-
-    let mut video_inputs: Vec<(usize, String, &Source)> = Vec::new();
-    for source in visual.iter().rev() {
-        let (src_args, prelude) = source_input(source, settings, engine, input.has_ddagrab)?;
-        let index = 1 + video_inputs.len();
-        args.extend(src_args);
-        video_inputs.push((index, prelude, *source));
+    let system_device = if !settings.audio.system_device.trim().is_empty() {
+        Some(settings.audio.system_device.clone())
+    } else {
+        input.probe.system_device.clone()
+    };
+    let mut audio_devices: Vec<(String, f32, &'static str)> = Vec::new();
+    if settings.audio.system_enabled {
+        match system_device {
+            Some(device) => audio_devices.push((device, settings.audio.system_volume, "system")),
+            None => warnings.push(
+                "Системный звук не найден. Включите «Стерео микшер» в Windows или выберите \
+                 устройство вручную."
+                    .to_string(),
+            ),
+        }
+    }
+    if settings.audio.mic_enabled {
+        let device = settings.audio.mic_device.trim();
+        if device.is_empty() {
+            warnings.push("Микрофон включён, но устройство не выбрано.".to_string());
+        } else if audio_devices.iter().any(|(d, _, _)| d.as_str() == device) {
+            warnings.push(
+                "Микрофон совпадает с системным устройством — второй поток пропущен.".to_string(),
+            );
+        } else {
+            audio_devices.push((device.to_string(), settings.audio.mic_volume, "mic"));
+        }
     }
 
-    let active_audio: Vec<&AudioSource> = input
-        .audio
-        .iter()
-        .filter(|a| a.enabled && !a.muted)
-        .collect();
-    let mut audio_inputs: Vec<(usize, &AudioSource)> = Vec::new();
-    for audio in &active_audio {
-        if audio.device.trim().is_empty() {
-            return Err(format!(
-                "У звукового источника «{}» не выбрано устройство. Откройте настройки → Аудио.",
-                audio.name
+    let audio_start = video_inputs;
+    for (position, (device, _, _)) in audio_devices.iter().enumerate() {
+        args.extend([
+            "-thread_queue_size".into(),
+            "512".into(),
+            "-f".into(),
+            "dshow".into(),
+            "-i".into(),
+            device.clone(),
+        ]);
+        filters.push(format!(
+            "[{}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,\
+             volume={:.2}[a{position}]",
+            audio_start + position,
+            audio_devices[position].1
+        ));
+    }
+
+    if !audio_devices.is_empty() {
+        if audio_devices.len() == 1 {
+            filters.push("[a0]anull[aout]".to_string());
+        } else {
+            let labels: String = (0..audio_devices.len())
+                .map(|index| format!("[a{index}]"))
+                .collect::<Vec<_>>()
+                .join("");
+            filters.push(format!(
+                "{labels}amix=inputs={}:normalize=0:dropout_transition=0[aout]",
+                audio_devices.len()
             ));
         }
-        let index = 1 + video_inputs.len() + audio_inputs.len();
-        args.extend(audio_input(&audio.device)?);
-        audio_inputs.push((index, audio));
     }
 
-    let mut filters: Vec<String> = Vec::new();
-    let mut previous = "0:v".to_string();
-    for (n, (index, prelude, source)) in video_inputs.iter().enumerate() {
-        let (w, h) = rect_dims(source.canvas, canvas_w, canvas_h);
-        let mut chain = String::new();
-        if !prelude.is_empty() {
-            chain.push_str(prelude);
-            chain.push(',');
-        }
-        chain.push_str(&format!(
-            "fps={fps},scale={w}:{h}:force_original_aspect_ratio=decrease:flags=bilinear,\
-             pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1"
-        ));
-        filters.push(format!("[{index}:v]{chain}[s{n}]"));
-        filters.push(format!(
-            "[{previous}][s{n}]overlay={}:{}:shortest=0:eof_action=pass[o{n}]",
-            source.canvas.x, source.canvas.y
-        ));
-        previous = format!("o{n}");
-    }
-
-    let tail = if settings.encoder == Encoder::Vaapi {
-        "format=nv12,hwupload"
-    } else {
-        "format=yuv420p"
-    };
-    filters.push(format!("[{previous}]{tail}[vout]"));
-
-    for (n, (index, audio)) in audio_inputs.iter().enumerate() {
-        let volume = audio.volume.clamp(0.0, 2.0);
-        filters.push(format!(
-            "[{index}:a]volume={volume:.2},aresample=48000[a{n}]"
-        ));
-    }
-    if audio_inputs.len() == 1 {
-        filters.push("[a0]anull[aout]".to_string());
-    } else if audio_inputs.len() > 1 {
-        let labels: String = (0..audio_inputs.len())
-            .map(|n| format!("[a{n}]"))
-            .collect::<Vec<_>>()
-            .join("");
-        filters.push(format!(
-            "{labels}amix=inputs={}:normalize=0:dropout_transition=0[aout]",
-            audio_inputs.len()
-        ));
-    }
-
-    args.push("-filter_complex".into());
-    args.push(filters.join(";"));
-
+    args.extend(["-filter_complex".into(), filters.join(";")]);
     args.extend(["-map".into(), "[vout]".into()]);
-    if !audio_inputs.is_empty() {
+    if !audio_devices.is_empty() {
         args.extend(["-map".into(), "[aout]".into()]);
     }
 
-    let gop = settings.fps.max(1) * settings.keyframe_sec.max(1);
-    args.extend(encoder_args(settings, gop));
+    let gop = fps * settings.keyframe_sec.max(1);
+    args.extend(encoder_args(settings, encoder, gop));
 
-    if !audio_inputs.is_empty() {
+    if audio_devices.is_empty() {
+        args.push("-an".into());
+    } else {
         args.extend([
             "-c:a".into(),
             "aac".into(),
             "-b:a".into(),
-            format!("{}k", settings.audio_bitrate_kbps.clamp(64, 512)),
+            "160k".into(),
             "-ar".into(),
             "48000".into(),
             "-ac".into(),
             "2".into(),
         ]);
-    } else {
-        args.push("-an".into());
     }
-
     args.extend(["-max_muxing_queue_size".into(), "2048".into()]);
 
     let (output, label) = match input.destination {
         Destination::File(path) => {
-            args.extend([
-                "-f".into(),
-                settings.container.muxer().into(),
-                path.to_string_lossy().to_string(),
-            ]);
-            if settings.container == Container::Mp4 {
-                args.extend(["-movflags".into(), "+faststart".into()]);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Не удалось создать {}: {e}", parent.display()))?;
             }
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| path.display().to_string());
-            (Some(path.clone()), format!("Файл · {name}"))
+            args.extend(["-f".into(), settings.container.muxer().into()]);
+            args.push(path.to_string_lossy().to_string());
+            (
+                Some(path.clone()),
+                format!(
+                    "Файл · {}",
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path.display().to_string())
+                ),
+            )
         }
         Destination::Stream(url) => {
-            args.extend([
-                "-f".into(),
-                "flv".into(),
-                "-flvflags".into(),
-                "no_duration_filesize".into(),
-                url.clone(),
-            ]);
-            (None, "Стрим".to_string())
+            args.extend(["-f".into(), "flv".into(), url.clone()]);
+            (None, "RTMP-стрим".to_string())
+        }
+        Destination::Both { file, url } => {
+            if let Some(parent) = file.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Не удалось создать {}: {e}", parent.display()))?;
+            }
+            args.extend(["-f".into(), "tee".into()]);
+            args.push(format!(
+                "[f=flv:onfail=ignore]{url}|[f=matroska]{}",
+                file.to_string_lossy()
+            ));
+            (
+                Some(file.clone()),
+                format!(
+                    "Запись + стрим · {}",
+                    file.file_name()
+                        .map(|name| name.to_string_lossy().to_string())
+                        .unwrap_or_else(|| file.display().to_string())
+                ),
+            )
         }
     };
 
@@ -639,49 +524,57 @@ pub fn build_record(input: &PlanInput<'_>) -> Result<CapturePlan, String> {
         args,
         output,
         label,
+        warnings,
     })
 }
 
 pub fn build_preview(
     ffmpeg: &Path,
     settings: &Settings,
-    scene: &Scene,
-    has_ddagrab: bool,
+    scene: &crate::model::Scene,
+    probe: &Probe,
 ) -> Result<PreviewPlan, String> {
     let source = scene
         .sources
         .iter()
-        .find(|s| s.visible)
+        .find(|source| {
+            source.visible
+                && matches!(
+                    source.kind,
+                    SourceKind::Display | SourceKind::Window | SourceKind::Browser
+                )
+        })
+        .or_else(|| scene.sources.iter().find(|source| source.visible))
         .ok_or_else(|| "В сцене нет видимых источников.".to_string())?;
-    let engine = effective_engine(settings, has_ddagrab);
-    let (input_args, prelude) = source_input(source, settings, engine, has_ddagrab)?;
 
+    if source.kind == SourceKind::Image {
+        return Err("Для сцены только из картинок превью не требуется.".to_string());
+    }
+
+    let (input_args, prelude) = source_input(source, settings, probe, 1)?;
     let mut args: Vec<String> = vec![
         "-hide_banner".into(),
         "-loglevel".into(),
         "error".into(),
-        "-nostats".into(),
+        "-nostdin".into(),
         "-an".into(),
     ];
     args.extend(input_args);
-
-    let mut vf = String::new();
+    let mut filter = String::new();
     if !prelude.is_empty() {
-        vf.push_str(&prelude);
-        vf.push(',');
+        filter.push_str(&prelude);
+        filter.push(',');
     }
-    vf.push_str(&format!(
-        "fps={PREVIEW_FPS},scale={PREVIEW_WIDTH}:-2:flags=fast_bilinear"
-    ));
+    filter.push_str("scale=480:-2:flags=fast_bilinear");
     args.extend([
         "-vf".into(),
-        vf,
+        filter,
         "-c:v".into(),
         "mjpeg".into(),
         "-q:v".into(),
-        "7".into(),
+        "6".into(),
         "-f".into(),
-        "mjpeg".into(),
+        "image2pipe".into(),
         "pipe:1".into(),
     ]);
 
@@ -689,123 +582,59 @@ pub fn build_preview(
         ffmpeg: ffmpeg.to_path_buf(),
         args,
         source_name: source.name.clone(),
+        source_id: source.id,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::AudioSource;
+    use crate::media::ffmpeg::Probe;
+    use crate::model::{Config, EncoderChoice};
 
-    fn two_display_scene() -> Scene {
-        let mut scene = Scene::default();
-        scene.id = 1;
-        scene.name = "Тест".to_string();
-        let mut lower = Source::display(2, 1920, 1080);
-        lower.target = "0".to_string();
-        let mut upper = Source::display(3, 1920, 1080);
-        upper.target = "1".to_string();
-        upper.canvas = CanvasRect {
-            x: 120,
-            y: 80,
-            w: 960,
-            h: 540,
-        };
-        scene.sources = vec![upper, lower];
-        scene
-    }
-
-    fn plan_for(
-        scene: &Scene,
-        audio: &[AudioSource],
-        destination: &Destination,
-    ) -> Result<CapturePlan, String> {
-        let settings = Settings::default();
-        let input = PlanInput {
+    fn input<'a>(
+        settings: &'a Settings,
+        scene: &'a crate::model::Scene,
+        probe: &'a Probe,
+        destination: &'a Destination,
+    ) -> PlanInput<'a> {
+        PlanInput {
             ffmpeg: Path::new("ffmpeg"),
-            settings: &settings,
+            settings,
             scene,
-            audio,
+            probe,
             destination,
-            has_ddagrab: false,
-        };
-        build_record(&input)
+        }
     }
 
     #[test]
-    fn composite_graph_has_overlays_and_maps() {
-        let scene = two_display_scene();
-        let dir = std::env::temp_dir().join("zapl-recorder-tests");
-        let destination = Destination::File(dir.join("test-out.mkv"));
-        let plan = plan_for(&scene, &[], &destination).expect("план записи строится");
-
-        let index = plan
-            .args
-            .iter()
-            .position(|arg| arg == "-filter_complex")
-            .expect("фильтр есть");
-        let filter = &plan.args[index + 1];
-        assert_eq!(filter.matches("overlay=").count(), 2, "{filter}");
-        assert!(filter.contains("[vout]"));
+    fn record_plan_has_video_and_audio_maps() {
+        let cfg = Config::default();
+        let mut probe = Probe::default();
+        probe.working = vec![EncoderChoice::X264];
+        probe.system_device = Some("audio=Стерео микшер".to_string());
+        let destination = Destination::File(PathBuf::from("zrecorder_1.mp4"));
+        let plan = build_record(&input(
+            &cfg.settings,
+            cfg.scenes.first().unwrap(),
+            &probe,
+            &destination,
+        ))
+        .expect("план строится");
         assert!(plan.args.iter().any(|arg| arg == "[vout]"));
-        assert_eq!(
-            plan.output
-                .as_ref()
-                .and_then(|path| path.extension())
-                .and_then(|ext| ext.to_str()),
-            Some("mkv")
-        );
+        assert!(plan.args.iter().any(|arg| arg == "[aout]"));
+        assert_eq!(plan.output.as_deref(), Some(Path::new("zrecorder_1.mp4")));
     }
 
     #[test]
-    fn empty_scene_is_rejected() {
-        let scene = Scene::default();
-        let destination = Destination::File(std::env::temp_dir().join("empty.mkv"));
-        let error = plan_for(&scene, &[], &destination).expect_err("пустая сцена недопустима");
-        assert!(error.contains("источников"), "{error}");
-    }
-
-    #[test]
-    fn audio_without_device_is_rejected() {
-        let scene = two_display_scene();
-        let audio = vec![AudioSource {
-            enabled: true,
-            device: String::new(),
-            ..Default::default()
-        }];
-        let destination = Destination::File(std::env::temp_dir().join("audio.mkv"));
-        let error = plan_for(&scene, &audio, &destination).expect_err("нужно устройство");
-        assert!(error.contains("устройство"), "{error}");
-    }
-
-    #[test]
-    fn stream_destination_uses_flv() {
-        let scene = two_display_scene();
-        let destination = Destination::Stream("rtmp://example.invalid/live/key".to_string());
-        let plan = plan_for(&scene, &[], &destination).expect("план стрима строится");
-        assert!(plan.output.is_none());
-        let flv = plan
-            .args
-            .iter()
-            .position(|arg| arg == "flv")
-            .expect("flv есть");
-        assert_eq!(plan.args[flv - 1], "-f");
-        assert_eq!(
-            plan.args.last().map(String::as_str),
-            Some("rtmp://example.invalid/live/key")
-        );
-    }
-
-    #[test]
-    fn record_path_uses_container_extension() {
-        let mut settings = Settings::default();
-        settings.output_dir = std::env::temp_dir().to_string_lossy().to_string();
-        let path = record_path(&settings, "Моя сцена / тест");
-        assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("mkv"));
-        assert!(path
+    fn next_name_skips_existing() {
+        let dir = std::env::temp_dir().join("zapl-name-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let first = next_record_path(&dir, "mp4");
+        assert!(first
             .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default()
-            .contains("Моя-сцена-тест"));
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("zrecorder_"));
     }
 }

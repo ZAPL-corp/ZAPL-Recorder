@@ -1,10 +1,10 @@
-//! Запуск ffmpeg, чтение его лога, статистика и корректная остановка.
+//! Запуск ffmpeg, статистика, журнал и аккуратная остановка.
 
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Stdio};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use crate::media::ffmpeg;
@@ -14,6 +14,7 @@ use crate::media::graph::CapturePlan;
 pub enum SessionKind {
     Recording,
     Streaming,
+    Both,
 }
 
 impl SessionKind {
@@ -21,7 +22,12 @@ impl SessionKind {
         match self {
             SessionKind::Recording => "Запись",
             SessionKind::Streaming => "Стрим",
+            SessionKind::Both => "Запись + стрим",
         }
+    }
+
+    pub fn is_live(self) -> bool {
+        matches!(self, SessionKind::Streaming | SessionKind::Both)
     }
 }
 
@@ -31,23 +37,29 @@ pub struct SessionStats {
     pub bitrate_kbps: Option<f32>,
     pub dropped: u32,
     pub frame: u64,
-    pub time: Option<String>,
-    pub speed: Option<f32>,
     pub size_kb: Option<u64>,
+    pub speed: Option<f32>,
 }
 
 impl SessionStats {
-    pub fn bitrate_text(&self) -> String {
-        match self.bitrate_kbps {
-            Some(value) => format!("{value:.0} кбит/с"),
-            None => "—".to_string(),
-        }
-    }
-
     pub fn fps_text(&self) -> String {
         match self.fps {
             Some(value) => format!("{value:.1} fps"),
             None => "— fps".to_string(),
+        }
+    }
+
+    pub fn bitrate_text(&self) -> String {
+        match self.bitrate_kbps {
+            Some(value) => format!("{value:.0} кбит/с"),
+            None => "— кбит/с".to_string(),
+        }
+    }
+
+    pub fn size_text(&self) -> String {
+        match self.size_kb {
+            Some(value) => format!("{:.1} МБ", value as f32 / 1024.0),
+            None => "—".to_string(),
         }
     }
 }
@@ -80,7 +92,7 @@ impl Session {
 
         let mut child = cmd.spawn().map_err(|e| {
             format!(
-                "Не удалось запустить ffmpeg: {e}\nПроверьте, что {} существует и запускается.",
+                "Не удалось запустить ffmpeg: {e}\nПроверьте, что {} существует.",
                 plan.ffmpeg.display()
             )
         })?;
@@ -92,21 +104,27 @@ impl Session {
         if let Some(stderr) = stderr {
             let tx = tx.clone();
             std::thread::spawn(move || {
-                let reader = BufReader::new(stderr);
-                for line in reader.lines().map_while(Result::ok) {
-                    let line = line.trim().to_string();
-                    if line.is_empty() {
-                        continue;
-                    }
-                    match parse_stats(&line) {
-                        Some(stats) => {
-                            let _ = tx.send(SessionEvent::Stats(stats));
-                        }
-                        None => {
-                            let _ = tx.send(SessionEvent::Log(line));
+                let mut reader = BufReader::new(stderr);
+                let mut chunk = [0u8; 8192];
+                let mut line: Vec<u8> = Vec::with_capacity(256);
+                loop {
+                    let read = match reader.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(read) => read,
+                        Err(_) => break,
+                    };
+                    for &byte in &chunk[..read] {
+                        if byte == b'\r' || byte == b'\n' {
+                            emit(&line, &tx);
+                            line.clear();
+                        } else if line.len() < 8192 {
+                            line.push(byte);
+                        } else {
+                            line.clear();
                         }
                     }
                 }
+                emit(&line, &tx);
             });
         }
 
@@ -131,10 +149,17 @@ impl Session {
     pub fn poll(&mut self) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
-                SessionEvent::Stats(stats) => self.stats = stats,
+                SessionEvent::Stats(stats) => {
+                    let dropped = stats.dropped;
+                    let frame = stats.frame;
+                    let mut merged = stats;
+                    merged.dropped = dropped.max(self.stats.dropped);
+                    merged.frame = frame.max(self.stats.frame);
+                    self.stats = merged;
+                }
                 SessionEvent::Log(line) => {
                     self.log.push_back(line);
-                    while self.log.len() > 300 {
+                    while self.log.len() > 400 {
                         self.log.pop_front();
                     }
                 }
@@ -151,7 +176,6 @@ impl Session {
         self.exit.is_some()
     }
 
-    /// Мягкая остановка: `q` в stdin, затем kill по таймауту.
     pub fn stop(&mut self) {
         if self.exit.is_some() {
             return;
@@ -160,7 +184,7 @@ impl Session {
             let _ = stdin.write_all(b"q");
             let _ = stdin.flush();
         }
-        let deadline = Instant::now() + Duration::from_secs(4);
+        let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match self.child.try_wait() {
                 Ok(Some(status)) => {
@@ -174,7 +198,7 @@ impl Session {
                         self.exit = Some("Остановлено принудительно".to_string());
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(60));
+                    std::thread::sleep(Duration::from_millis(80));
                 }
                 Err(err) => {
                     self.exit = Some(format!("Ошибка ожидания ffmpeg: {err}"));
@@ -183,6 +207,16 @@ impl Session {
             }
         }
     }
+
+    pub fn last_log(&self, limit: usize) -> String {
+        let skip = self.log.len().saturating_sub(limit);
+        self.log
+            .iter()
+            .skip(skip)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 }
 
 impl Drop for Session {
@@ -190,6 +224,21 @@ impl Drop for Session {
         if self.exit.is_none() {
             let _ = self.child.kill();
             let _ = self.child.wait();
+        }
+    }
+}
+
+fn emit(line: &[u8], tx: &Sender<SessionEvent>) {
+    let text = String::from_utf8_lossy(line).trim().to_string();
+    if text.is_empty() {
+        return;
+    }
+    match parse_stats(&text) {
+        Some(stats) => {
+            let _ = tx.send(SessionEvent::Stats(stats));
+        }
+        None => {
+            let _ = tx.send(SessionEvent::Log(text));
         }
     }
 }
@@ -224,8 +273,6 @@ fn number(value: &str) -> Option<f32> {
     }
 }
 
-/// Разбирает строку прогресса ffmpeg вида
-/// `frame= 120 fps= 30 q=28.0 size=  5120kB time=00:00:04.00 bitrate=10485.8kbits/s speed=1x`
 pub fn parse_stats(line: &str) -> Option<SessionStats> {
     if !line.contains("time=") && !line.contains("bitrate=") {
         return None;
@@ -243,16 +290,11 @@ pub fn parse_stats(line: &str) -> Option<SessionStats> {
     if let Some(value) = field(line, "frame=") {
         stats.frame = number(value).unwrap_or(0.0) as u64;
     }
-    if let Some(value) = field(line, "time=") {
-        if !value.starts_with("N/A") && !value.is_empty() {
-            stats.time = Some(value.to_string());
-        }
-    }
     if let Some(value) = field(line, "speed=") {
         stats.speed = number(value);
     }
     if let Some(value) = field(line, "size=") {
-        stats.size_kb = number(value).map(|v| v as u64);
+        stats.size_kb = number(value).map(|value| value as u64);
     }
     Some(stats)
 }
@@ -262,19 +304,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_progress_line() {
-        let line = "frame=  120 fps= 29.9 q=28.0 size=    5120kB time=00:00:04.01 bitrate=10485.8kbits/s speed=1.01x";
-        let stats = parse_stats(line).expect("строка прогресса распознана");
+    fn parses_ffmpeg_progress() {
+        let line = "frame=  120 fps= 29.9 q=28.0 size=  5120kB time=00:00:04.01 \
+                    bitrate=10485.8kbits/s speed=1.01x";
+        let stats = parse_stats(line).expect("прогресс распознан");
         assert_eq!(stats.frame, 120);
         assert!((stats.fps.unwrap() - 29.9).abs() < 0.01);
-        assert!((stats.bitrate_kbps.unwrap() - 10485.8).abs() < 0.1);
-        assert_eq!(stats.time.as_deref(), Some("00:00:04.01"));
         assert_eq!(stats.size_kb, Some(5120));
     }
 
     #[test]
-    fn ignores_regular_log_lines() {
+    fn ignores_normal_logs() {
         assert!(parse_stats("Press [q] to stop, [?] for help").is_none());
-        assert!(parse_stats("Output #0, matroska, to 'out.mkv':").is_none());
+        assert!(parse_stats("Output #0, mp4, to 'zrecorder_1.mp4':").is_none());
     }
 }

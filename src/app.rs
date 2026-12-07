@@ -1,72 +1,46 @@
 //! Состояние приложения и связка интерфейса с ffmpeg.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, TextureHandle, TextureOptions};
 
-use crate::config::{self, Config};
+use crate::config;
 use crate::media::{
-    self, ffmpeg, CapturePlan, Destination, Preview, PreviewFrame, Session, SessionKind,
+    self, ffmpeg, CapturePlan, Destination, PlanInput, Preview, PreviewFrame, Session, SessionKind,
 };
-use crate::model::{
-    AudioKind, AudioSource, CanvasRect, Id, Mode, Scene, ScreenRect, Source, SourceKind,
-};
+use crate::model::{Config, Id, Scene, Source, SourceKind};
+use crate::sys::{self, CpuMonitor};
 use crate::ui;
 
 pub const APP_NAME: &str = "ZAPL Recorder";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const FFMPEG_HINT: &str =
-    "ffmpeg не найден. Положите ffmpeg.exe (Linux: ffmpeg) в папку bin рядом \
-с программой или установите его в PATH, затем нажмите «Проверить ffmpeg».";
+pub const FFMPEG_HINT: &str = "ffmpeg не найден. Положите ffmpeg.exe рядом с zapl-recorder.exe \
+или в папку bin, затем нажмите «Проверить ffmpeg».";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum SettingsTab {
-    General,
-    Video,
-    Output,
+pub enum RunMode {
+    Record,
     Stream,
-    Audio,
+    Both,
+}
+
+impl RunMode {
+    pub fn kind(self) -> SessionKind {
+        match self {
+            RunMode::Record => SessionKind::Recording,
+            RunMode::Stream => SessionKind::Streaming,
+            RunMode::Both => SessionKind::Both,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Confirm {
     Scene(Id),
     Source(Id),
-}
-
-impl Confirm {
-    pub fn text(self, app: &RecorderApp) -> String {
-        match self {
-            Confirm::Scene(id) => {
-                let name = app
-                    .cfg
-                    .scene(id)
-                    .map(|s| s.name.clone())
-                    .unwrap_or_default();
-                format!("Удалить сцену «{name}» со всеми источниками?")
-            }
-            Confirm::Source(id) => {
-                let name = app
-                    .cfg
-                    .active_scene()
-                    .and_then(|s| s.sources.iter().find(|x| x.id == id))
-                    .map(|s| s.name.clone())
-                    .unwrap_or_default();
-                format!("Удалить источник «{name}»?")
-            }
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct SessionSummary {
-    pub kind: SessionKind,
-    pub title: String,
-    pub output: Option<PathBuf>,
-    pub duration: Duration,
-    pub message: String,
 }
 
 #[derive(Clone, Debug)]
@@ -80,67 +54,62 @@ pub struct RecorderApp {
     pub cfg: Config,
     pub ffmpeg: Option<PathBuf>,
     pub probe: Option<ffmpeg::Probe>,
+    pub probe_rx: Option<Receiver<Result<ffmpeg::Probe, String>>>,
+    pub probe_error: Option<String>,
     pub session: Option<Session>,
-    pub last_summary: Option<SessionSummary>,
     pub preview: Option<Preview>,
     pub preview_texture: Option<TextureHandle>,
     pub preview_error: Option<String>,
     pub preview_due: Option<Instant>,
-    pub preview_last_at: Option<Instant>,
-    pub settings_open: bool,
-    pub settings_tab: SettingsTab,
+    pub selected_source: Option<Id>,
     pub show_log: bool,
     pub show_about: bool,
     pub confirm: Option<Confirm>,
     pub toast: Option<Toast>,
     pub log: VecDeque<String>,
-    pub selected_source: Option<Id>,
-    pub show_keys: bool,
     pub dirty: bool,
     pub last_edit: Option<Instant>,
-    pub config_path: Option<PathBuf>,
-    pub last_command: Option<String>,
-    pub os_name: String,
+    pub cpu: CpuMonitor,
+    pub windows: Vec<String>,
+    pub image_textures: HashMap<String, Option<TextureHandle>>,
+    pub show_key: bool,
 }
 
 impl RecorderApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         ui::theme::apply(&cc.egui_ctx);
         let cfg = config::load();
-        config::save_example_if_missing(&cfg);
+        let selected_source = cfg
+            .active_scene()
+            .and_then(|scene| scene.sources.first().map(|source| source.id));
+
         let mut app = Self {
             cfg,
             ffmpeg: None,
             probe: None,
+            probe_rx: None,
+            probe_error: None,
             session: None,
-            last_summary: None,
             preview: None,
             preview_texture: None,
             preview_error: None,
             preview_due: None,
-            preview_last_at: None,
-            settings_open: false,
-            settings_tab: SettingsTab::General,
+            selected_source,
             show_log: false,
             show_about: false,
             confirm: None,
             toast: None,
             log: VecDeque::new(),
-            selected_source: None,
-            show_keys: false,
             dirty: false,
             last_edit: None,
-            config_path: None,
-            last_command: None,
-            os_name: os_label().to_string(),
+            cpu: CpuMonitor::new(),
+            windows: sys::list_windows(),
+            image_textures: HashMap::new(),
+            show_key: false,
         };
-        app.selected_source = app
-            .cfg
-            .active_scene()
-            .and_then(|scene| scene.sources.first().map(|s| s.id));
         app.refresh_ffmpeg();
         if app.cfg.settings.preview_enabled {
-            app.request_preview_restart(400);
+            app.request_preview_restart(900);
         }
         app
     }
@@ -150,36 +119,34 @@ impl RecorderApp {
     // ------------------------------------------------------------------
 
     pub fn refresh_ffmpeg(&mut self) {
-        self.ffmpeg = ffmpeg::locate();
-        self.probe = self.ffmpeg.as_ref().map(|path| ffmpeg::probe(path));
-        match (&self.ffmpeg, &self.probe) {
-            (Some(path), Some(probe)) => {
-                let version = probe
-                    .version
-                    .clone()
-                    .unwrap_or_else(|| "версия неизвестна".to_string());
-                self.push_log(format!("ffmpeg: {} ({version})", path.display()));
-                self.preview_error = None;
-                self.request_preview_restart(200);
-            }
-            _ => {
-                self.preview_error = Some(FFMPEG_HINT.to_string());
-                self.push_log(FFMPEG_HINT.to_string());
-            }
-        }
+        self.stop_preview();
+        self.probe = None;
+        self.probe_error = None;
+        self.ffmpeg = ffmpeg::locate(&self.cfg.settings.ffmpeg_path);
+        let Some(path) = self.ffmpeg.clone() else {
+            self.probe_rx = None;
+            self.probe_error = Some(FFMPEG_HINT.to_string());
+            self.push_log(FFMPEG_HINT.to_string());
+            return;
+        };
+
+        self.push_log(format!("ffmpeg: {}", path.display()));
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let probe = ffmpeg::probe(&path);
+            let _ = tx.send(Ok(probe));
+        });
+        self.probe_rx = Some(rx);
     }
 
-    pub fn has_ddagrab(&self) -> bool {
-        self.probe
-            .as_ref()
-            .map(|p| p.has_ddagrab())
-            .unwrap_or(false)
+    pub fn has_ffmpeg(&self) -> bool {
+        self.probe.is_some()
     }
 
     pub fn audio_devices(&self) -> &[String] {
         self.probe
             .as_ref()
-            .map(|p| p.audio_devices.as_slice())
+            .map(|probe| probe.audio_devices.as_slice())
             .unwrap_or(&[])
     }
 
@@ -196,11 +163,16 @@ impl RecorderApp {
             self.preview_error = Some(FFMPEG_HINT.to_string());
             return;
         };
+        let Some(probe) = self.probe.clone() else {
+            self.preview_error = Some("Проверяю ffmpeg…".to_string());
+            self.preview_due = Some(Instant::now() + Duration::from_millis(500));
+            return;
+        };
         let settings = self.cfg.settings.clone();
         let Some(scene) = self.cfg.active_scene().cloned() else {
             return;
         };
-        match media::build_preview(&ffmpeg, &settings, &scene, self.has_ddagrab()) {
+        match media::build_preview(&ffmpeg, &settings, &scene, &probe) {
             Ok(plan) => match Preview::start(&plan) {
                 Ok(preview) => {
                     self.preview_error = None;
@@ -220,163 +192,200 @@ impl RecorderApp {
     }
 
     fn upload_frame(&mut self, ctx: &egui::Context, frame: PreviewFrame) {
-        let expected = frame.width.saturating_mul(frame.height).saturating_mul(4);
-        if frame.width == 0 || frame.height == 0 || frame.rgba.len() < expected {
+        if frame.width == 0 || frame.height == 0 {
             return;
         }
-        let image =
-            egui::ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
-        match self.preview_texture.as_mut() {
-            Some(texture) => texture.set(image, TextureOptions::LINEAR),
-            None => {
-                self.preview_texture =
-                    Some(ctx.load_texture("zapl-preview", image, TextureOptions::LINEAR));
-            }
+        let expected = frame.width as usize * frame.height as usize * 4;
+        if frame.rgba.len() < expected {
+            return;
         }
-        self.preview_last_at = Some(Instant::now());
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [frame.width as usize, frame.height as usize],
+            &frame.rgba,
+        );
+        if self.preview_texture.is_some() {
+            if let Some(texture) = self.preview_texture.as_mut() {
+                texture.set(image, TextureOptions::LINEAR);
+            }
+        } else {
+            self.preview_texture =
+                Some(ctx.load_texture("zapl-preview", image, TextureOptions::LINEAR));
+        }
+    }
+
+    pub fn image_texture(&mut self, ctx: &egui::Context, path: &str) -> Option<TextureHandle> {
+        if let Some(cached) = self.image_textures.get(path) {
+            return cached.clone();
+        }
+        let texture = image::open(path).ok().map(|image| {
+            let image = image.to_rgba8();
+            let size = [image.width() as usize, image.height() as usize];
+            let color = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
+            ctx.load_texture(format!("image-{path}"), color, TextureOptions::LINEAR)
+        });
+        self.image_textures
+            .insert(path.to_string(), texture.clone());
+        texture
     }
 
     // ------------------------------------------------------------------
-    // Запись и стрим
+    // Запись, стрим, запись + стрим
     // ------------------------------------------------------------------
 
-    fn make_plan(&self, destination: Destination) -> Result<(CapturePlan, String), String> {
+    fn make_plan(&self, destination: Destination) -> Result<CapturePlan, String> {
         let ffmpeg = self
             .ffmpeg
             .as_ref()
             .ok_or_else(|| FFMPEG_HINT.to_string())?;
+        let probe = self
+            .probe
+            .as_ref()
+            .ok_or_else(|| "ffmpeg ещё проверяется. Подождите пару секунд.".to_string())?;
         let scene = self
             .cfg
             .active_scene()
             .cloned()
             .ok_or_else(|| "Нет активной сцены.".to_string())?;
         let settings = self.cfg.settings.clone();
-        let audio = self.cfg.audio.clone();
-        let input = media::graph::PlanInput {
+        let input = PlanInput {
             ffmpeg,
             settings: &settings,
             scene: &scene,
-            audio: &audio,
+            probe,
             destination: &destination,
-            has_ddagrab: self.has_ddagrab(),
         };
-        let plan = media::build_record(&input)?;
-        Ok((plan, scene.name))
+        media::build_record(&input)
     }
 
-    pub fn start_record(&mut self) {
+    pub fn start(&mut self, mode: RunMode) {
         if self.session.is_some() {
             return;
         }
-        let scene_name = self
-            .cfg
-            .active_scene()
-            .map(|s| s.name.clone())
-            .unwrap_or_else(|| "scene".to_string());
-        let path = media::graph::record_path(&self.cfg.settings, &scene_name);
-        match self.make_plan(Destination::File(path.clone())) {
-            Ok((plan, _)) => {
-                let title = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "запись".to_string());
-                self.begin_session(plan, SessionKind::Recording, title);
-            }
-            Err(err) => self.toast(err, true),
-        }
-    }
-
-    pub fn start_stream(&mut self) {
-        if self.session.is_some() {
-            return;
-        }
-        let Some(target) = self.cfg.settings.active_stream_target().cloned() else {
+        if self.probe.is_none() {
             self.toast(
-                "Нет площадки для стрима. Откройте Настройки → Стрим и добавьте её.",
+                if self.ffmpeg.is_some() {
+                    "ffmpeg ещё проверяется, подождите пару секунд."
+                } else {
+                    FFMPEG_HINT
+                },
                 true,
             );
             return;
+        }
+
+        if matches!(mode, RunMode::Stream | RunMode::Both) {
+            let stream = &self.cfg.settings.stream;
+            if stream.url.trim().is_empty() {
+                self.toast("Укажите RTMP-адрес сервера.", true);
+                return;
+            }
+            if stream.key.trim().is_empty() {
+                self.toast("Укажите ключ стрима.", true);
+                return;
+            }
+        }
+
+        let output_dir = PathBuf::from(&self.cfg.settings.output_dir);
+        if let Err(err) = std::fs::create_dir_all(&output_dir) {
+            self.toast(format!("Не удалось создать папку записей: {err}"), true);
+            return;
+        }
+
+        let ext = if mode == RunMode::Both {
+            "mkv"
+        } else {
+            self.cfg.settings.container.ext()
         };
-        if target.url.trim().is_empty() {
-            self.toast("У площадки пустой RTMP-адрес.", true);
-            return;
-        }
-        if target.key.trim().is_empty() {
-            self.toast("Укажите ключ стрима в настройках площадки.", true);
-            return;
-        }
-        let destination = Destination::Stream(target.ingest());
+        let path = media::next_record_path(&output_dir, ext);
+        let destination = match mode {
+            RunMode::Record => Destination::File(path.clone()),
+            RunMode::Stream => Destination::Stream(self.cfg.settings.stream.ingest()),
+            RunMode::Both => Destination::Both {
+                file: path.clone(),
+                url: self.cfg.settings.stream.ingest(),
+            },
+        };
+
         match self.make_plan(destination) {
-            Ok((plan, _)) => {
-                let title = format!("{} · {}", target.platform.label(), target.name);
-                self.begin_session(plan, SessionKind::Streaming, title);
+            Ok(plan) => {
+                for warning in &plan.warnings {
+                    self.push_log(format!("Внимание: {warning}"));
+                }
+                self.push_log(format!("Старт: {}", plan.label));
+                self.push_log(format!("$ {}", plan.command_line()));
+                self.stop_preview();
+                let title = plan
+                    .output
+                    .as_ref()
+                    .and_then(|path| path.file_name())
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "RTMP".to_string());
+                match Session::start(&plan, mode.kind(), title.clone()) {
+                    Ok(session) => {
+                        self.session = Some(session);
+                        self.save_now(false);
+                        self.toast(format!("{} запущен: {title}", mode.kind().label()), false);
+                    }
+                    Err(err) => self.toast(err, true),
+                }
             }
             Err(err) => self.toast(err, true),
         }
     }
 
-    fn begin_session(&mut self, plan: CapturePlan, kind: SessionKind, title: String) {
-        self.stop_preview();
-        self.log_command(&plan);
-        match Session::start(&plan, kind, title.clone()) {
-            Ok(session) => {
-                self.session = Some(session);
-                self.toast(format!("{}: старт — {title}", kind.label()), false);
-            }
-            Err(err) => self.toast(err, true),
-        }
-    }
-
-    pub fn stop_session(&mut self) {
-        if let Some(mut session) = self.session.take() {
-            session.stop();
-            self.complete_session(session);
-        }
-        self.request_preview_restart(500);
-    }
-
-    fn complete_session(&mut self, session: Session) {
-        let summary = SessionSummary {
-            kind: session.kind,
-            title: session.title.clone(),
-            output: session.output.clone(),
-            duration: session.elapsed(),
-            message: session
-                .exit
-                .clone()
-                .unwrap_or_else(|| "остановлено".to_string()),
+    pub fn stop(&mut self) {
+        let Some(mut session) = self.session.take() else {
+            return;
         };
-        if let Some(path) = &summary.output {
-            self.push_log(format!("Файл записи: {}", path.display()));
+        session.stop();
+        let duration = session.elapsed();
+        let exit = session.exit.clone().unwrap_or_default();
+        let output = session.output.clone();
+        let kind = session.kind;
+
+        if let Some(path) = &output {
+            self.push_log(format!("Файл: {}", path.display()));
         }
         self.push_log(format!(
-            "{} «{}»: {} · {}",
-            summary.kind.label(),
-            summary.title,
-            summary.message,
-            ui::format_duration(summary.duration)
+            "{} остановлен · {} · {}",
+            kind.label(),
+            ui::format_duration(duration),
+            exit
         ));
-        let text = match &summary.output {
-            Some(path) => format!(
-                "Запись сохранена: {} · {}",
-                path.file_name().unwrap_or_default().to_string_lossy(),
-                ui::format_duration(summary.duration)
-            ),
-            None => format!(
-                "Стрим «{}» остановлен · {}",
-                summary.title,
-                ui::format_duration(summary.duration)
-            ),
-        };
-        self.last_summary = Some(summary);
-        self.toast(text, false);
-    }
 
-    fn log_command(&mut self, plan: &CapturePlan) {
-        self.push_log(format!("Запуск: {}", plan.label));
-        let line = plan.command_line();
-        self.push_log(format!("$ {line}"));
-        self.last_command = Some(line);
+        let failed = exit.contains("код") || exit.contains("аварийно");
+        if failed {
+            let tail = session.last_log(8);
+            if !tail.is_empty() {
+                self.push_log(tail);
+            }
+            self.toast(
+                format!("{}: ошибка ffmpeg. Подробности в журнале.", kind.label()),
+                true,
+            );
+        } else if let Some(path) = output {
+            self.toast(
+                format!(
+                    "Сохранено: {} · {}",
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path.display().to_string()),
+                    ui::format_duration(duration)
+                ),
+                false,
+            );
+        } else {
+            self.toast(
+                format!(
+                    "{} остановлен · {}",
+                    kind.label(),
+                    ui::format_duration(duration)
+                ),
+                false,
+            );
+        }
+
+        self.request_preview_restart(700);
     }
 
     pub fn open_output_dir(&mut self) {
@@ -386,49 +395,42 @@ impl RecorderApp {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Настройки, сцены, источники
-    // ------------------------------------------------------------------
-
-    pub fn apply_mode(&mut self, mode: Mode) {
-        if self.cfg.settings.mode == mode {
-            return;
-        }
-        self.cfg.settings.apply_mode(mode);
-        self.toast(
-            format!(
-                "{}: {}p{} · {} кбит/с",
-                mode.label(),
-                self.cfg.settings.canvas_h,
-                self.cfg.settings.fps,
-                self.cfg.settings.bitrate_kbps
+    pub fn open_browser_for(&mut self, source: &Source) {
+        match media::open_url(&source.target) {
+            Ok(()) => self.toast(
+                "Браузер открыт. Поставьте окно в область источника и не перекрывайте.",
+                false,
             ),
-            false,
-        );
-        self.mark_dirty();
+            Err(err) => self.toast(err, true),
+        }
     }
 
-    pub fn mark_dirty(&mut self) {
-        self.dirty = true;
-        self.last_edit = Some(Instant::now());
-        self.request_preview_restart(900);
+    pub fn refresh_windows(&mut self) {
+        self.windows = sys::list_windows();
+        self.toast(format!("Найдено окон: {}", self.windows.len()), false);
     }
 
-    pub fn mark_dirty_light(&mut self) {
-        self.dirty = true;
-        self.last_edit = Some(Instant::now());
-    }
+    // ------------------------------------------------------------------
+    // Конфигурация, сцены и источники
+    // ------------------------------------------------------------------
 
     pub fn save_now(&mut self, notify: bool) {
         match config::save(&self.cfg) {
-            Ok(path) => {
+            Ok(_) => {
                 self.dirty = false;
-                self.config_path = Some(path);
                 if notify {
                     self.toast("Настройки сохранены", false);
                 }
             }
             Err(err) => self.toast(err, true),
+        }
+    }
+
+    pub fn mark_dirty(&mut self, preview: bool) {
+        self.dirty = true;
+        self.last_edit = Some(Instant::now());
+        if preview {
+            self.request_preview_restart(900);
         }
     }
 
@@ -441,8 +443,9 @@ impl RecorderApp {
     }
 
     pub fn push_log(&mut self, line: impl Into<String>) {
-        let stamp = chrono::Local::now().format("%H:%M:%S");
-        self.log.push_back(format!("[{stamp}] {}", line.into()));
+        let elapsed = self.log.len();
+        self.log
+            .push_back(format!("[{elapsed:04}] {}", line.into()));
         while self.log.len() > 400 {
             self.log.pop_front();
         }
@@ -456,42 +459,41 @@ impl RecorderApp {
         self.selected_source = self
             .cfg
             .active_scene()
-            .and_then(|scene| scene.sources.first().map(|s| s.id));
-        self.mark_dirty_light();
-        self.request_preview_restart(400);
+            .and_then(|scene| scene.sources.first().map(|source| source.id));
+        self.mark_dirty(true);
     }
 
     pub fn add_scene(&mut self) {
         let id = self.cfg.next_id();
-        let number = self.cfg.scenes.len() + 1;
+        let name = format!("Сцена {}", self.cfg.scenes.len() + 1);
         self.cfg.scenes.push(Scene {
             id,
-            name: format!("Сцена {number}"),
+            name,
             sources: Vec::new(),
         });
         self.cfg.active_scene = id;
         self.selected_source = None;
-        self.mark_dirty();
+        self.mark_dirty(true);
     }
 
     pub fn duplicate_scene(&mut self) {
         let Some(scene) = self.cfg.active_scene().cloned() else {
             return;
         };
-        let new_id = self.cfg.next_id();
+        let id = self.cfg.next_id();
         let mut copy = scene.clone();
-        copy.id = new_id;
+        copy.id = id;
         copy.name = format!("{} (копия)", scene.name);
         for source in &mut copy.sources {
             source.id = self.cfg.next_id();
         }
         self.cfg.scenes.push(copy);
-        self.cfg.active_scene = new_id;
+        self.cfg.active_scene = id;
         self.selected_source = self
             .cfg
             .active_scene()
-            .and_then(|s| s.sources.first().map(|x| x.id));
-        self.mark_dirty();
+            .and_then(|scene| scene.sources.first().map(|source| source.id));
+        self.mark_dirty(true);
     }
 
     pub fn remove_scene(&mut self, id: Id) {
@@ -501,15 +503,14 @@ impl RecorderApp {
         }
         self.cfg.scenes.retain(|scene| scene.id != id);
         if self.cfg.active_scene == id {
-            let next = self.cfg.scenes[0].id;
-            self.cfg.active_scene = next;
+            self.cfg.active_scene = self.cfg.scenes[0].id;
         }
         self.selected_source = None;
-        self.mark_dirty();
+        self.mark_dirty(true);
     }
 
     pub fn move_scene(&mut self, id: Id, delta: i32) {
-        let Some(index) = self.cfg.scenes.iter().position(|s| s.id == id) else {
+        let Some(index) = self.cfg.scenes.iter().position(|scene| scene.id == id) else {
             return;
         };
         let target = index as i32 + delta;
@@ -517,37 +518,18 @@ impl RecorderApp {
             return;
         }
         self.cfg.scenes.swap(index, target as usize);
-        self.mark_dirty_light();
+        self.mark_dirty(false);
     }
 
     pub fn add_source(&mut self, kind: SourceKind) {
         let id = self.cfg.next_id();
         let (canvas_w, canvas_h) = (self.cfg.settings.canvas_w, self.cfg.settings.canvas_h);
-        let mut source = Source::of_kind(id, kind);
-        source.canvas = match kind {
-            SourceKind::Display => CanvasRect::full(canvas_w, canvas_h),
-            _ => {
-                let w = (canvas_w / 2).max(320);
-                let h = (canvas_h / 2).max(180);
-                CanvasRect {
-                    x: ((canvas_w.saturating_sub(w)) / 2) as i32,
-                    y: ((canvas_h.saturating_sub(h)) / 2) as i32,
-                    w,
-                    h,
-                }
-            }
-        };
-        source.screen = ScreenRect {
-            x: 60,
-            y: 60,
-            w: canvas_w.min(1280),
-            h: canvas_h.min(720),
-        };
+        let source = Source::of_kind(id, kind, canvas_w, canvas_h);
         if let Some(scene) = self.cfg.active_scene_mut() {
             scene.sources.insert(0, source);
         }
         self.selected_source = Some(id);
-        self.mark_dirty();
+        self.mark_dirty(true);
     }
 
     pub fn remove_source(&mut self, id: Id) {
@@ -558,16 +540,16 @@ impl RecorderApp {
             self.selected_source = self
                 .cfg
                 .active_scene()
-                .and_then(|scene| scene.sources.first().map(|s| s.id));
+                .and_then(|scene| scene.sources.first().map(|source| source.id));
         }
-        self.mark_dirty();
+        self.mark_dirty(true);
     }
 
     pub fn move_source(&mut self, id: Id, delta: i32) {
         let Some(scene) = self.cfg.active_scene_mut() else {
             return;
         };
-        let Some(index) = scene.sources.iter().position(|s| s.id == id) else {
+        let Some(index) = scene.sources.iter().position(|source| source.id == id) else {
             return;
         };
         let target = index as i32 + delta;
@@ -575,70 +557,42 @@ impl RecorderApp {
             return;
         }
         scene.sources.swap(index, target as usize);
-        self.mark_dirty();
+        self.mark_dirty(true);
     }
 
     pub fn set_source_visible(&mut self, id: Id, visible: bool) {
         if let Some(scene) = self.cfg.active_scene_mut() {
-            if let Some(source) = scene.sources.iter_mut().find(|s| s.id == id) {
+            if let Some(source) = scene.sources.iter_mut().find(|source| source.id == id) {
                 source.visible = visible;
             }
         }
-        self.mark_dirty();
+        self.mark_dirty(true);
     }
 
-    pub fn apply_source_draft(&mut self, id: Id, draft: Source) {
+    pub fn apply_source(&mut self, id: Id, draft: Source) {
         if let Some(scene) = self.cfg.active_scene_mut() {
-            if let Some(source) = scene.sources.iter_mut().find(|s| s.id == id) {
+            if let Some(source) = scene.sources.iter_mut().find(|source| source.id == id) {
                 *source = draft;
             }
         }
-        self.mark_dirty();
+        self.image_textures.clear();
+        self.mark_dirty(true);
     }
 
-    pub fn open_browser_for(&mut self, source: &Source) {
-        match media::open_browser(&source.target, source.screen) {
-            Ok(()) => self.toast(
-                "Окно браузера открыто — не перекрывайте его другими окнами.",
-                false,
-            ),
-            Err(err) => self.toast(err, true),
-        }
-    }
-
-    pub fn add_audio(&mut self, kind: AudioKind) {
-        let id = self.cfg.next_id();
-        let audio = AudioSource {
-            id,
-            name: match kind {
-                AudioKind::Mic => "Микрофон".to_string(),
-                AudioKind::Desktop => "Системный звук".to_string(),
-            },
-            kind,
-            device: self
-                .audio_devices()
-                .first()
-                .cloned()
-                .unwrap_or_else(|| default_device(kind)),
-            volume: 1.0,
-            muted: false,
-            enabled: true,
-        };
-        self.cfg.audio.push(audio);
-        self.mark_dirty_light();
-    }
-
-    pub fn refresh_devices(&mut self) {
-        if let Some(ffmpeg) = self.ffmpeg.clone() {
-            let devices = ffmpeg::audio_devices(&ffmpeg);
-            let count = devices.len();
-            if let Some(probe) = self.probe.as_mut() {
-                probe.audio_devices = devices;
+    pub fn apply_resolution(&mut self, width: u32, height: u32) {
+        self.cfg.settings.canvas_w = width;
+        self.cfg.settings.canvas_h = height;
+        if let Some(scene) = self.cfg.active_scene_mut() {
+            for source in &mut scene.sources {
+                if source.kind == SourceKind::Display {
+                    source.canvas.w = width;
+                    source.canvas.h = height;
+                    source.canvas.x = 0;
+                    source.canvas.y = 0;
+                }
             }
-            self.toast(format!("Найдено устройств звука: {count}"), false);
-        } else {
-            self.toast(FFMPEG_HINT, true);
         }
+        self.mark_dirty(true);
     }
 
     // ------------------------------------------------------------------
@@ -646,6 +600,31 @@ impl RecorderApp {
     // ------------------------------------------------------------------
 
     fn tick(&mut self, ctx: &egui::Context) {
+        let probe_result = self.probe_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        if let Some(result) = probe_result {
+            self.probe_rx = None;
+            match result {
+                Ok(probe) => {
+                    let summary = probe.summary();
+                    let version = probe.version.clone().unwrap_or_default();
+                    self.push_log(format!("ffmpeg готов: {version} · {summary}"));
+                    if probe.system_device.is_none() {
+                        self.push_log(
+                            "Системный звук: «Стерео микшер» не найден — включите его в Windows."
+                                .to_string(),
+                        );
+                    }
+                    self.probe = Some(probe);
+                    self.probe_error = None;
+                    self.request_preview_restart(300);
+                }
+                Err(err) => {
+                    self.probe_error = Some(err.clone());
+                    self.push_log(err);
+                }
+            }
+        }
+
         if let Some(session) = self.session.as_mut() {
             session.poll();
         }
@@ -655,24 +634,17 @@ impl RecorderApp {
             .map(|session| session.is_finished())
             .unwrap_or(false)
         {
-            if let Some(session) = self.session.take() {
-                self.complete_session(session);
-            }
+            self.stop();
         }
 
-        let frame = self
-            .preview
-            .as_ref()
-            .and_then(|preview| preview.next_frame());
-        if let Some(frame) = frame {
-            self.upload_frame(ctx, frame);
+        let mut latest_frame = None;
+        if let Some(preview) = &self.preview {
+            while let Some(frame) = preview.next_frame() {
+                latest_frame = Some(frame);
+            }
         }
-        let preview_error = self
-            .preview
-            .as_ref()
-            .and_then(|preview| preview.last_error());
-        if let Some(err) = preview_error {
-            self.preview_error = Some(err);
+        if let Some(frame) = latest_frame {
+            self.upload_frame(ctx, frame);
         }
 
         if self.session.is_some() {
@@ -692,20 +664,24 @@ impl RecorderApp {
         if self.dirty
             && self
                 .last_edit
-                .map(|at| at.elapsed() >= Duration::from_millis(800))
+                .map(|at| at.elapsed() >= Duration::from_millis(900))
                 .unwrap_or(false)
         {
             self.save_now(false);
         }
-
-        if let Some(toast) = &self.toast {
-            if toast.at.elapsed() > Duration::from_secs(5) {
-                self.toast = None;
-            }
+        let toast_expired = self
+            .toast
+            .as_ref()
+            .map(|toast| toast.at.elapsed() > Duration::from_secs(6))
+            .unwrap_or(false);
+        if toast_expired {
+            self.toast = None;
         }
 
         if self.session.is_some() || self.preview.is_some() || self.toast.is_some() || self.dirty {
-            ctx.request_repaint_after(Duration::from_millis(120));
+            ctx.request_repaint_after(Duration::from_millis(150));
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(1000));
         }
     }
 }
@@ -725,17 +701,12 @@ impl eframe::App for RecorderApp {
         let ctx = ui.ctx().clone();
         self.tick(&ctx);
 
-        let panel_frame = egui::Frame::NONE
+        let panel = egui::Frame::NONE
             .fill(ui::theme::BG_PANEL)
             .inner_margin(egui::Margin::same(8));
-        let status_frame = egui::Frame::NONE
-            .fill(ui::theme::BG_PANEL)
-            .inner_margin(egui::Margin::same(8));
-
-        egui::Panel::top("menu_bar")
-            .frame(panel_frame)
+        egui::Panel::top("menu")
+            .frame(panel)
             .show(ui, |ui| ui::top_bar(self, ui));
-
         egui::Panel::top("toolbar")
             .frame(
                 egui::Frame::NONE
@@ -743,15 +714,14 @@ impl eframe::App for RecorderApp {
                     .inner_margin(egui::Margin::same(8)),
             )
             .show(ui, |ui| ui::toolbar(self, ui));
-
-        egui::Panel::bottom("status_bar")
-            .frame(status_frame)
+        egui::Panel::bottom("status")
+            .frame(panel)
             .show(ui, |ui| ui::status_bar(self, ui));
 
-        egui::Panel::left("scenes_panel")
+        egui::Panel::left("scenes")
             .resizable(true)
-            .default_size(268.0)
-            .size_range(220.0..=400.0)
+            .default_size(300.0)
+            .size_range(250.0..=430.0)
             .frame(
                 egui::Frame::NONE
                     .fill(ui::theme::BG)
@@ -770,10 +740,10 @@ impl eframe::App for RecorderApp {
                     });
             });
 
-        egui::Panel::right("mixer_panel")
+        egui::Panel::right("stream")
             .resizable(true)
-            .default_size(262.0)
-            .size_range(220.0..=380.0)
+            .default_size(310.0)
+            .size_range(270.0..=420.0)
             .frame(
                 egui::Frame::NONE
                     .fill(ui::theme::BG)
@@ -783,7 +753,7 @@ impl eframe::App for RecorderApp {
                 egui::ScrollArea::vertical()
                     .id_salt("right_scroll")
                     .auto_shrink([false, false])
-                    .show(ui, |ui| ui::mixer::panel(self, ui));
+                    .show(ui, |ui| ui::sidebar::panel(self, ui));
             });
 
         egui::CentralPanel::default()
@@ -798,24 +768,6 @@ impl eframe::App for RecorderApp {
                 ui::controls::bar(self, ui);
             });
 
-        ui::settings::window(self, &ctx);
         ui::dialogs::windows(self, &ctx);
-    }
-}
-
-fn os_label() -> &'static str {
-    if cfg!(windows) {
-        "Windows"
-    } else if cfg!(target_os = "macos") {
-        "macOS"
-    } else {
-        "Linux"
-    }
-}
-
-fn default_device(kind: AudioKind) -> String {
-    match kind {
-        AudioKind::Mic => "default".to_string(),
-        AudioKind::Desktop => "default".to_string(),
     }
 }
