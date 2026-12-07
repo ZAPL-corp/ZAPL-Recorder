@@ -116,10 +116,7 @@ pub fn list_windows() -> Vec<String> {
         EnumWindows, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible,
     };
 
-    unsafe extern "system" fn collect(
-        hwnd: HWND,
-        lparam: LPARAM,
-    ) -> windows::Win32::Foundation::BOOL {
+    unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
         unsafe {
             if IsWindowVisible(hwnd).as_bool() {
                 let len = GetWindowTextLengthW(hwnd);

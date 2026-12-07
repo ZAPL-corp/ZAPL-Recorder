@@ -15,7 +15,7 @@ use eframe::egui::{self, RichText};
 use crate::app::{Confirm, RecorderApp};
 use crate::model::SourceKind;
 use crate::sys;
-use crate::ui::theme::{self, TEXT_WEAK};
+use crate::ui::theme::TEXT_WEAK;
 
 pub fn format_duration(duration: Duration) -> String {
     let total = duration.as_secs();

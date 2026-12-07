@@ -47,7 +47,7 @@ C:\Users\<пользователь>\Videos\zrecorder_2.mp4
 Локальная сборка не нужна. Репозиторий собирается в GitHub Actions
 (`.github/workflows/build.yml`) на `windows-latest`:
 
-1. Скачивается ffmpeg (полная сборка Gyan).
+1. Скачивается ffmpeg (сборка BtbN win64-gpl, резервное зеркало gyan.dev).
 2. `cargo build --release`.
 3. В архив `zapl-recorder-windows-x64.zip` кладутся `zapl-recorder.exe`, `ffmpeg.exe`,
    `README.md` и `LICENSE`.
