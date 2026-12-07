@@ -9,7 +9,7 @@ pub use graph::{
     build_preview, build_record, next_record_path, CapturePlan, Destination, PlanInput,
 };
 pub use preview::{Preview, PreviewFrame};
-pub use session::{Session, SessionKind, SessionStats};
+pub use session::{Session, SessionKind};
 
 use std::path::Path;
 use std::process::Command;

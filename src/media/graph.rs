@@ -350,7 +350,7 @@ pub fn build_record(input: &PlanInput<'_>) -> Result<CapturePlan, String> {
 
     let direct = visible.len() == 1 && covers_canvas(visible[0].canvas, canvas_w, canvas_h);
     let mut filters: Vec<String> = Vec::new();
-    let mut video_inputs = 0usize;
+    let video_inputs;
 
     if direct {
         let source = visible[0];
